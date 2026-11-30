@@ -6206,6 +6206,13 @@ static CK_RV test_generate_key(void* args)
         ret = funcList->C_GenerateKey(session, &mech, tmpl, tmplCnt, NULL);
         CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD, "Generate Key no object");
     }
+    /* A count too large to walk is refused before the template is read. */
+    if (ret == CKR_OK) {
+        ret = funcList->C_GenerateKey(session, &genericMech, valueTmpl,
+                                      (CK_ULONG)INT_MAX + 1, &key);
+        CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD,
+                       "Generate Key oversized attribute count");
+    }
     /* The mechanism makes the key value, so the template may not give one. */
     if (ret == CKR_OK) {
         ret = funcList->C_GenerateKey(session, &genericMech, valueTmpl,
