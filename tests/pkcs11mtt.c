@@ -1893,7 +1893,6 @@ static CK_RV test_wrap_unwrap_key(void* args)
     CK_ATTRIBUTE tmpl[] = {
       {CKA_CLASS, &secretKeyClass, sizeof(secretKeyClass)},
       {CKA_KEY_TYPE, &keyType, sizeof(keyType)},
-      {CKA_VALUE, CK_NULL_PTR, 0},
     };
     CK_ULONG     tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
 

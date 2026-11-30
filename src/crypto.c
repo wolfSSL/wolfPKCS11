@@ -2619,7 +2619,8 @@ static CK_RV CreateObject(WP11_Session* session, CK_ATTRIBUTE_PTR pTemplate,
 }
 
 /* Validate the template for a secret key an operation creates, before any
- * key material is computed for it. */
+ * key material is computed for it. The operation computes the key value, so
+ * the template may not supply a CKA_VALUE. */
 static CK_RV CheckSecretKeyTemplate(CK_ATTRIBUTE_PTR pTemplate,
                                     CK_ULONG ulCount)
 {
@@ -2647,6 +2648,11 @@ static CK_RV CheckSecretKeyTemplate(CK_ATTRIBUTE_PTR pTemplate,
         else if (!WP11_KeyType_IsSecret(*(CK_KEY_TYPE*)attr->pValue)) {
             rv = CKR_TEMPLATE_INCONSISTENT;
         }
+    }
+    if (rv == CKR_OK) {
+        FindAttributeType(pTemplate, ulCount, CKA_VALUE, &attr);
+        if (attr != NULL)
+            rv = CKR_TEMPLATE_INCONSISTENT;
     }
 
     return rv;
@@ -10346,11 +10352,12 @@ static CK_RV wp11_C_GenerateKey(CK_SESSION_HANDLE hSession,
         int idx;
 
         /* C_GenerateKey always yields a secret key of the mechanism-implied
-         * type. Reject a template that names a different class or key type
-         * rather than letting it override the generated object. Every
-         * occurrence is checked because a later duplicate would otherwise be
-         * applied by SetAttributeValue. The count is bounded to int as
-         * elsewhere so a caller-supplied length cannot drive an over-read. */
+         * type. Reject a template that names a different class or key type,
+         * or supplies a value, rather than letting it override the generated
+         * object. Every occurrence is checked because a later duplicate would
+         * otherwise be applied by SetAttributeValue. The count is bounded to
+         * int as elsewhere so a caller-supplied length cannot drive an
+         * over-read. */
         for (idx = 0; idx < (int)ulCount && rv == CKR_OK; idx++) {
             CK_ATTRIBUTE* attr = &pTemplate[idx];
 
@@ -10367,6 +10374,10 @@ static CK_RV wp11_C_GenerateKey(CK_SESSION_HANDLE hSession,
                     rv = CKR_ATTRIBUTE_VALUE_INVALID;
                 else if (*(CK_KEY_TYPE*)attr->pValue != keyType)
                     rv = CKR_TEMPLATE_INCONSISTENT;
+            }
+            /* The mechanism makes the key value. */
+            else if (attr->type == CKA_VALUE) {
+                rv = CKR_TEMPLATE_INCONSISTENT;
             }
         }
     }
@@ -12083,6 +12094,11 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
     if (rv != CKR_OK)
         return CKR_TEMPLATE_INCONSISTENT;
 
+    /* The key value comes from the wrapped key, not the template. */
+    FindAttributeType(pTemplate, ulAttributeCount, CKA_VALUE, &attr);
+    if (attr != NULL)
+        return CKR_TEMPLATE_INCONSISTENT;
+
     if (!CK_ULONG_FITS_WORD32(ulWrappedKeyLen))
         return CKR_WRAPPED_KEY_LEN_RANGE;
 
@@ -12690,7 +12706,6 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
     CK_RV rv = CKR_OK;
     WP11_Session* session;
     WP11_Object* obj = NULL;
-    CK_ATTRIBUTE* valueAttr = NULL;
 #ifdef WP11_DERIVE_SECRET_KEY
     /* The CKM_CONCATENATE_BASE_AND_KEY second key or the HKDF salt key. */
     WP11_Object* otherKey = NULL;
@@ -12805,11 +12820,6 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
                            CKO_SECRET_KEY);
     if (rv == CKR_OK)
         rv = CheckSecretKeyTemplate(pTemplate, ulAttributeCount);
-    if (rv == CKR_OK) {
-        FindAttributeType(pTemplate, ulAttributeCount, CKA_VALUE, &valueAttr);
-        if (valueAttr != NULL)
-            rv = CKR_TEMPLATE_INCONSISTENT;
-    }
     if (rv != CKR_OK)
         return rv;
 
