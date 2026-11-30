@@ -41,6 +41,8 @@
 #include <dlfcn.h>
 #endif
 
+#include <limits.h>
+
 #include "unit.h"
 #include "testdata.h"
 #include <wolfpkcs11/internal.h>
@@ -2783,6 +2785,14 @@ static CK_RV test_mlkem_secret_template_value(void* args)
         CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
                        "ML-KEM Encapsulate size query with a value");
     }
+    /* A count too large to walk is refused before the template is read. */
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            (CK_ULONG)INT_MAX + 1, NULL,
+                                            &ctLen, &secret);
+        CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD,
+                       "ML-KEM Encapsulate oversized attribute count");
+    }
     if (ret == CKR_OK) {
         ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
                                             tmplCnt - 1, NULL, &ctLen,
@@ -2844,6 +2854,13 @@ static CK_RV test_mlkem_secret_template_value(void* args)
     if (ret == CKR_OK) {
         CHECK_COND(secret == CK_INVALID_HANDLE, ret,
                    "No key for a decapsulate template with a value");
+    }
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &mech, priv, tmpl,
+                                            (CK_ULONG)INT_MAX + 1,
+                                            ciphertext, ctLen, &secret);
+        CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD,
+                       "ML-KEM Decapsulate oversized attribute count");
     }
     if (ret == CKR_OK) {
         ret = funcListExt->C_DecapsulateKey(session, &mech, priv, tmpl,

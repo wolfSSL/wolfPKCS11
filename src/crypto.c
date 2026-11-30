@@ -10270,7 +10270,9 @@ static CK_RV wp11_C_GenerateKey(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GenerateKey", rv);
         return rv;
     }
-    if (pMechanism == NULL || pTemplate == NULL || phKey == NULL) {
+    /* The template is walked with an int index. */
+    if (pMechanism == NULL || pTemplate == NULL || phKey == NULL ||
+            ulCount > (CK_ULONG)INT_MAX) {
         rv = CKR_ARGUMENTS_BAD;
         WOLFPKCS11_LEAVE("C_GenerateKey", rv);
         return rv;
@@ -14106,8 +14108,9 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
 #ifdef WOLFPKCS11_MLKEM
     if (WP11_Session_Get(hSession, &session) != 0)
         return CKR_SESSION_HANDLE_INVALID;
+    /* The template is walked with an int index. */
     if (pMechanism == NULL || pTemplate == NULL || phKey == NULL ||
-        pulCiphertextLen == NULL)
+        pulCiphertextLen == NULL || ulAttributeCount > (CK_ULONG)INT_MAX)
         return CKR_ARGUMENTS_BAD;
 
     ret = WP11_Object_Find(session, hPublicKey, &pubObj);
@@ -14253,8 +14256,9 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
 #ifdef WOLFPKCS11_MLKEM
     if (WP11_Session_Get(hSession, &session) != 0)
         return CKR_SESSION_HANDLE_INVALID;
+    /* The template is walked with an int index. */
     if (pMechanism == NULL || pCiphertext == NULL || pTemplate == NULL ||
-        phKey == NULL)
+        phKey == NULL || ulAttributeCount > (CK_ULONG)INT_MAX)
         return CKR_ARGUMENTS_BAD;
 
     ret = WP11_Object_Find(session, hPrivateKey, &privObj);
