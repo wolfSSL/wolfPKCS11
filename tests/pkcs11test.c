@@ -6177,7 +6177,15 @@ static CK_RV test_generate_key(void* args)
         { CKA_VALUE_LEN,       &keyLen,            sizeof(keyLen)             },
     };
     int               tmplCnt = sizeof(tmpl)/sizeof(*tmpl);
+    CK_MECHANISM      genericMech = { CKM_GENERIC_SECRET_KEY_GEN, NULL, 0 };
+    byte              value[32];
+    CK_ATTRIBUTE      valueTmpl[] = {
+        { CKA_VALUE_LEN,       &keyLen,            sizeof(keyLen)             },
+        { CKA_VALUE,           value,              sizeof(value)              },
+    };
+    int               valueTmplCnt = sizeof(valueTmpl)/sizeof(*valueTmpl);
 
+    memset(value, 0x5a, sizeof(value));
     mech.mechanism      = CKM_AES_KEY_GEN;
     mech.ulParameterLen = 0;
     mech.pParameter     = NULL;
@@ -6198,6 +6206,24 @@ static CK_RV test_generate_key(void* args)
         ret = funcList->C_GenerateKey(session, &mech, tmpl, tmplCnt, NULL);
         CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD, "Generate Key no object");
     }
+    /* The mechanism makes the key value, so the template may not give one. */
+    if (ret == CKR_OK) {
+        ret = funcList->C_GenerateKey(session, &genericMech, valueTmpl,
+                                      valueTmplCnt, &key);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "Generate Key with a value");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(key == CK_INVALID_HANDLE, ret,
+                   "No key for a generate template with a value");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GenerateKey(session, &genericMech, valueTmpl,
+                                      valueTmplCnt - 1, &key);
+        CHECK_CKR(ret, "Generate Key without a value");
+    }
+    if (key != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, key);
 
     return ret;
 }
@@ -6352,6 +6378,12 @@ static CK_RV test_aes_wrap_unwrap_key(void* args)
         { CKA_KEY_TYPE,          &aesKeyType,       sizeof(aesKeyType)    },
     };
     CK_ULONG     tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    CK_ATTRIBUTE valueTmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &aesKeyType,       sizeof(aesKeyType)    },
+        { CKA_VALUE,             keyData,           sizeof(keyData)       },
+    };
+    CK_ULONG     valueTmplCnt = sizeof(valueTmpl) / sizeof(*valueTmpl);
 
     memset(keyData, 7, sizeof(keyData));
     wrappedKeyLen = sizeof(wrappedKey);
@@ -6371,6 +6403,19 @@ static CK_RV test_aes_wrap_unwrap_key(void* args)
     funcList->C_DestroyObject(session, key);
     key = CK_INVALID_HANDLE;
 
+    /* The value comes from the wrapped key, even when the template's value
+     * matches it. */
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &mech, wrappingKey, wrappedKey,
+                                    wrappedKeyLen, valueTmpl, valueTmplCnt,
+                                    &key);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "AES UnWrap Key with a value");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(key == CK_INVALID_HANDLE, ret,
+                   "No key for an unwrap template with a value");
+    }
     if (ret == CKR_OK) {
         ret = funcList->C_UnwrapKey(session, &mech, wrappingKey, wrappedKey,
                                             wrappedKeyLen, tmpl, tmplCnt, &key);
@@ -6440,7 +6485,6 @@ static CK_RV test_wrap_unwrap_key(void* args)
     CK_ATTRIBUTE tmpl[] = {
       {CKA_CLASS, &secretKeyClass, sizeof(secretKeyClass)},
       {CKA_KEY_TYPE, &keyType, sizeof(keyType)},
-      {CKA_VALUE, CK_NULL_PTR, 0},
     };
     CK_ULONG     tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
 
