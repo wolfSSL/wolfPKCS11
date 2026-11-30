@@ -340,6 +340,7 @@ struct WP11_Object {
     word32 freeEpoch;                  /* Call epoch the object was unlinked */
     word32 logoutCnt;                  /* Slot logouts when it was removed    */
     word32 addLogoutCnt;               /* User logouts when it was created    */
+    byte removed;                      /* Removed from its object list        */
     byte unlinked;                     /* Destroyed or retired by logout      */
     byte replaced;                     /* Unlinked by a reload of the token,
                                         * with the key unchanged              */
