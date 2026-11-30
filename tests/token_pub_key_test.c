@@ -48,6 +48,12 @@
 #if defined(DEBUG_WOLFPKCS11) && defined(TEST_FILE_STORE)
     #define TEST_LEGACY_STORE
 #endif
+
+#if defined(HAVE_PTHREAD) && !defined(SINGLE_THREADED) && \
+    !defined(WOLFPKCS11_SINGLE_THREADED)
+    #define TEST_THREADS
+    #include <pthread.h>
+#endif
 #ifdef DEBUG_WOLFPKCS11
 #ifdef __cplusplus
 extern "C" {
@@ -57,6 +63,10 @@ extern void WP11_Test_StoreLegacyFormat(int on);
 extern void WP11_Test_StoreCloseFailAfter(int closes);
 #endif
 extern void WP11_Slot_SetPinCheckHook(void (*hook)(void));
+#if !defined(WOLFPKCS11_NSS) && defined(HAVE_AES_KEYWRAP)
+extern void WP11_Test_SetKeyDecodedHook(void (*hook)(void));
+extern void WP11_Test_SetDiscardHook(void (*hook)(void));
+#endif
 #ifdef __cplusplus
 }
 #endif
@@ -445,6 +455,36 @@ static void test_so_logout_ends_ops(void)
 }
 #endif
 
+#ifdef TEST_FILE_STORE
+/* Run fn in another process. Returns CKR_PIN_LEN_RANGE when fn did. */
+static CK_RV other_process(CK_SLOT_ID slot, CK_RV (*fn)(CK_SLOT_ID slot))
+{
+    CK_RV rv = CKR_OK;
+    CK_C_INITIALIZE_ARGS args;
+    pid_t pid;
+    int status = 0;
+
+    pid = fork();
+    if (pid == 0) {
+        (void)funcList->C_Finalize(NULL);
+        XMEMSET(&args, 0, sizeof(args));
+        args.flags = CKF_OS_LOCKING_OK;
+        rv = funcList->C_Initialize(&args);
+        if (rv == CKR_OK)
+            rv = fn(slot);
+        (void)funcList->C_Finalize(NULL);
+        _exit(rv == CKR_OK ? 0 : (rv == CKR_PIN_LEN_RANGE ? 2 : 1));
+    }
+    if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status))
+        rv = CKR_GENERAL_ERROR;
+    else if (WEXITSTATUS(status) == 2)
+        rv = CKR_PIN_LEN_RANGE;
+    else if (WEXITSTATUS(status) != 0)
+        rv = CKR_GENERAL_ERROR;
+    return rv;
+}
+#endif
+
 #ifdef HAVE_AES_CBC
 static byte newPin[] = "newpin1234567890";
 
@@ -539,7 +579,334 @@ static void test_set_pin_ends_ops(int destroy)
     shutdown_lib(session);
 }
 
+/* A user logout under an empty user PIN keeps the keys, so operations on
+ * public keys continue and those on private keys end. */
+static void test_user_logout_keeps_keys(int destroy)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE privSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+
+    printf("--- user logout with an empty PIN keeps the keys%s ---\n",
+           destroy ? " of a destroyed key" : "");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = empty_pin_token(slot);
+    if (rv == CKR_PIN_LEN_RANGE) {
+        printf("SKIP: empty user PIN not allowed\n");
+        shutdown_lib(CK_INVALID_HANDLE);
+        return;
+    }
+    if (rv == CKR_OK)
+        rv = open_session(slot, &opSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &privSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_USER, (byte*)"");
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_TRUE, privId, &priv);
+    if (rv == CKR_OK)
+        rv = encrypt_start(opSession, key);
+    if (rv == CKR_OK)
+        rv = encrypt_start(privSession, priv);
+    if (rv == CKR_OK && destroy)
+        rv = funcList->C_DestroyObject(session, key);
+    if (rv == CKR_OK && destroy)
+        rv = funcList->C_DestroyObject(session, priv);
+    if (rv == CKR_OK)
+        rv = funcList->C_Logout(session);
+    CHECK_RV(rv, "encryptions started and user logged out", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_RV(encrypt_more(opSession), "public key encryption continues",
+                 CKR_OK);
+        CHECK_RV(encrypt_more(privSession),
+                 "private key encryption ended by the logout",
+                 CKR_OPERATION_NOT_INITIALIZED);
+        if (!destroy) {
+            CHECK_RV(check_aes_key(session, pubId),
+                     "public key usable after the logout", CKR_OK);
+        }
+    }
+    if (opSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(opSession);
+    if (privSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(privSession);
+    shutdown_lib(session);
+}
+
+/* An SO logout under an empty user PIN keeps the keys, so an operation on a
+ * destroyed public key continues, as does an NSS one on a private key. */
+static void test_so_logout_keeps_destroyed_op(void)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+#ifdef WOLFPKCS11_NSS
+    CK_SESSION_HANDLE privSession = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+#endif
+
+    printf("--- SO logout with an empty PIN keeps a destroyed key's "
+           "operation ---\n");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = empty_pin_token(slot);
+    if (rv == CKR_PIN_LEN_RANGE) {
+        printf("SKIP: empty user PIN not allowed\n");
+        shutdown_lib(CK_INVALID_HANDLE);
+        return;
+    }
+    if (rv == CKR_OK)
+        rv = open_session(slot, &opSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+#ifdef WOLFPKCS11_NSS
+    if (rv == CKR_OK)
+        rv = open_session(slot, &privSession);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_USER, (byte*)"");
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_TRUE, privId, &priv);
+    if (rv == CKR_OK)
+        rv = funcList->C_Logout(session);
+#endif
+    if (rv == CKR_OK)
+        rv = login(session, CKU_SO, soPin);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = encrypt_start(opSession, key);
+#ifdef WOLFPKCS11_NSS
+    if (rv == CKR_OK)
+        rv = encrypt_start(privSession, priv);
+#endif
+    if (rv == CKR_OK)
+        rv = funcList->C_DestroyObject(session, key);
+    if (rv == CKR_OK)
+        rv = funcList->C_Logout(session);
+    CHECK_RV(rv, "encryption started, key destroyed and SO logged out",
+             CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_RV(encrypt_more(opSession), "encryption continues", CKR_OK);
+    #ifdef WOLFPKCS11_NSS
+        CHECK_RV(encrypt_more(privSession), "private key encryption continues",
+                 CKR_OK);
+    #endif
+    }
+#ifdef WOLFPKCS11_NSS
+    if (privSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(privSession);
+#endif
+    if (opSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(opSession);
+    shutdown_lib(session);
+}
+
+#if defined(DEBUG_WOLFPKCS11) && !defined(WOLFPKCS11_NSS) && \
+    defined(HAVE_AES_KEYWRAP)
+#define WRAP_RACE_SET_PIN      0
+#define WRAP_RACE_DESTROY      1
+#define WRAP_RACE_DESTROYING   2
+#define WRAP_RACE_REMOVED      3
+
+static CK_SESSION_HANDLE wrapSession = CK_INVALID_HANDLE;
+static CK_SESSION_HANDLE wrapOther = CK_INVALID_HANDLE;
+static CK_OBJECT_HANDLE wrapTarget = CK_INVALID_HANDLE;
+static int wrapRace = WRAP_RACE_SET_PIN;
+static int wrapCountdown = 0;
+static CK_RV wrapHookRv = CKR_GENERAL_ERROR;
+
+static void wrap_discard_hook(void)
+{
+    WP11_Test_SetDiscardHook(NULL);
+    (void)funcList->C_Logout(wrapSession);
+}
+
+#ifdef TEST_THREADS
+static pthread_mutex_t wrapMutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wrapCond = PTHREAD_COND_INITIALIZER;
+static pthread_t wrapThread;
+static int wrapThreadStarted = 0;
+static int wrapStep = 0;
+
+/* Hold the destroy between removing the key and discarding it. */
+static void wrap_hold_discard_hook(void)
+{
+    WP11_Test_SetDiscardHook(NULL);
+    pthread_mutex_lock(&wrapMutex);
+    wrapStep = 1;
+    pthread_cond_broadcast(&wrapCond);
+    while (wrapStep != 2)
+        pthread_cond_wait(&wrapCond, &wrapMutex);
+    pthread_mutex_unlock(&wrapMutex);
+}
+
+static void* wrap_destroy_thread(void* arg)
+{
+    (void)arg;
+    wrapHookRv = funcList->C_DestroyObject(wrapOther, wrapTarget);
+    return NULL;
+}
+#endif
+
+/* On the second key check of C_WrapKey, the wrapped key's, log out and set the
+ * empty PIN again, or log out after, during or inside a destroy of the key. */
+static void wrap_logout_hook(void)
+{
+    if (wrapCountdown > 0 && --wrapCountdown == 0) {
+        if (wrapRace == WRAP_RACE_SET_PIN) {
+            (void)funcList->C_Logout(wrapSession);
+            wrapHookRv = funcList->C_SetPIN(wrapSession,
+                (CK_UTF8CHAR_PTR)"", 0, (CK_UTF8CHAR_PTR)"", 0);
+        }
+    #ifdef TEST_THREADS
+        else if (wrapRace == WRAP_RACE_REMOVED) {
+            wrapStep = 0;
+            WP11_Test_SetDiscardHook(wrap_hold_discard_hook);
+            wrapThreadStarted = (pthread_create(&wrapThread, NULL,
+                wrap_destroy_thread, NULL) == 0);
+            if (wrapThreadStarted) {
+                pthread_mutex_lock(&wrapMutex);
+                while (wrapStep != 1)
+                    pthread_cond_wait(&wrapCond, &wrapMutex);
+                pthread_mutex_unlock(&wrapMutex);
+                (void)funcList->C_Logout(wrapSession);
+            }
+        }
+    #endif
+        else {
+            if (wrapRace == WRAP_RACE_DESTROYING)
+                WP11_Test_SetDiscardHook(wrap_discard_hook);
+            wrapHookRv = funcList->C_DestroyObject(wrapOther, wrapTarget);
+            if (wrapRace == WRAP_RACE_DESTROY)
+                (void)funcList->C_Logout(wrapSession);
+        }
+    }
+}
+
+/* Under an empty PIN, a user logout after C_WrapKey checked a private key
+ * stops the wrap, with a public C_SetPIN after it or the key destroyed. */
+static void test_logout_during_private_wrap(int race)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE wrapKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_BBOOL ckTrue = CK_TRUE;
+    CK_ATTRIBUTE wrapTmpl[] = { { CKA_WRAP, &ckTrue, sizeof(ckTrue) } };
+    CK_MECHANISM mech = { CKM_AES_KEY_WRAP, NULL, 0 };
+    byte wrapped[64];
+    CK_ULONG wrappedLen = sizeof(wrapped);
+    CK_SESSION_INFO info;
+
+    printf("--- user logout during a wrap of a private key%s ---\n",
+           race == WRAP_RACE_SET_PIN ? ", then C_SetPIN" :
+           (race == WRAP_RACE_DESTROY ? " destroyed before" :
+           (race == WRAP_RACE_DESTROYING ? " destroyed during it" :
+            " removed but not yet discarded")));
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = empty_pin_token(slot);
+    if (rv == CKR_PIN_LEN_RANGE) {
+        printf("SKIP: empty user PIN not allowed\n");
+        shutdown_lib(CK_INVALID_HANDLE);
+        return;
+    }
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &wrapOther);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_USER, (byte*)"");
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &wrapKey);
+    if (rv == CKR_OK)
+        rv = funcList->C_SetAttributeValue(session, wrapKey, wrapTmpl, 1);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_TRUE, privId, &priv);
+    if (rv == CKR_OK) {
+        rv = funcList->C_WrapKey(session, &mech, wrapKey, priv, wrapped,
+                                 &wrappedLen);
+    }
+    CHECK_RV(rv, "user wraps a private key", CKR_OK);
+    if (rv == CKR_OK) {
+        wrapSession = session;
+        wrapTarget = priv;
+        wrapRace = race;
+        wrapCountdown = 2;
+        wrapHookRv = CKR_GENERAL_ERROR;
+        wrappedLen = sizeof(wrapped);
+        WP11_Test_SetKeyDecodedHook(wrap_logout_hook);
+        rv = funcList->C_WrapKey(session, &mech, wrapKey, priv, wrapped,
+                                 &wrappedLen);
+    #ifdef TEST_THREADS
+        if (wrapThreadStarted) {
+            pthread_mutex_lock(&wrapMutex);
+            wrapStep = 2;
+            pthread_cond_broadcast(&wrapCond);
+            pthread_mutex_unlock(&wrapMutex);
+            pthread_join(wrapThread, NULL);
+            wrapThreadStarted = 0;
+        }
+    #endif
+        WP11_Test_SetKeyDecodedHook(NULL);
+        WP11_Test_SetDiscardHook(NULL);
+        CHECK_TRUE(funcList->C_GetSessionInfo(session, &info) == CKR_OK &&
+                   info.state == CKS_RW_PUBLIC_SESSION,
+                   "user logged out during the wrap");
+        CHECK_RV(wrapHookRv, "call during the wrap", CKR_OK);
+        CHECK_TRUE(rv != CKR_OK, "private key not wrapped after the logout");
+    }
+    if (wrapOther != CK_INVALID_HANDLE) {
+        (void)funcList->C_CloseSession(wrapOther);
+        wrapOther = CK_INVALID_HANDLE;
+    }
+    shutdown_lib(session);
+}
+#endif
+
 #ifdef TEST_FILE_STORE
+static byte* setOldPin;
+static CK_ULONG setOldLen;
+static byte* setPin;
+static CK_ULONG setLen;
+
+static CK_RV set_pin(CK_SLOT_ID slot)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+
+    rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = funcList->C_SetPIN(session, setOldPin, setOldLen, setPin, setLen);
+    return rv;
+}
+
+/* Change the user PIN from a public session of another process. */
+static CK_RV other_process_set_pin(CK_SLOT_ID slot, byte* oldPin,
+                                   CK_ULONG oldLen, byte* pin, CK_ULONG len)
+{
+    setOldPin = oldPin;
+    setOldLen = oldLen;
+    setPin = pin;
+    setLen = len;
+    return other_process(slot, set_pin);
+}
+
 /* A reload that drops the empty PIN's key ends an operation on a destroyed
  * public key. */
 static void test_reload_ends_destroyed_op(void)
@@ -548,11 +915,7 @@ static void test_reload_ends_destroyed_op(void)
     CK_SLOT_ID slot = 0;
     CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
     CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
-    CK_SESSION_HANDLE other = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
-    CK_C_INITIALIZE_ARGS args;
-    pid_t pid;
-    int status = 0;
 
     printf("--- reload ends an operation on a destroyed key ---\n");
     cleanup_test_files();
@@ -575,24 +938,8 @@ static void test_reload_ends_destroyed_op(void)
     if (rv == CKR_OK)
         rv = funcList->C_DestroyObject(session, key);
     if (rv == CKR_OK) {
-        pid = fork();
-        if (pid == 0) {
-            (void)funcList->C_Finalize(NULL);
-            XMEMSET(&args, 0, sizeof(args));
-            args.flags = CKF_OS_LOCKING_OK;
-            if (funcList->C_Initialize(&args) != CKR_OK ||
-                    open_session(slot, &other) != CKR_OK ||
-                    funcList->C_SetPIN(other, (CK_UTF8CHAR_PTR)"", 0, newPin,
-                                       sizeof(newPin) - 1) != CKR_OK) {
-                _exit(1);
-            }
-            (void)funcList->C_Finalize(NULL);
-            _exit(0);
-        }
-        if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
-                WEXITSTATUS(status) != 0) {
-            rv = CKR_GENERAL_ERROR;
-        }
+        rv = other_process_set_pin(slot, (byte*)"", 0, newPin,
+                                   sizeof(newPin) - 1);
     }
     CHECK_RV(rv, "other process sets the user PIN", CKR_OK);
     if (rv == CKR_OK)
@@ -601,6 +948,225 @@ static void test_reload_ends_destroyed_op(void)
     if (rv == CKR_OK) {
         CHECK_RV(encrypt_more(opSession), "encryption ended by the reload",
                  CKR_OPERATION_NOT_INITIALIZED);
+    }
+    if (opSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(opSession);
+    shutdown_lib(session);
+}
+
+/* A reload after another process changes the user PIN keeps the SO's
+ * operation on a public key, as the SO keeps the public-object key. */
+static void test_reload_keeps_so_op(int destroy)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+
+    printf("--- reload keeps an SO operation on a%s public key ---\n",
+           destroy ? " destroyed" : "");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = provision(slot);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &opSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_SO, soPin);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = encrypt_start(opSession, key);
+    if (rv == CKR_OK && destroy)
+        rv = funcList->C_DestroyObject(session, key);
+    if (rv == CKR_OK) {
+        rv = other_process_set_pin(slot, userPin, sizeof(userPin) - 1,
+                                   userPin2, sizeof(userPin2) - 1);
+    }
+    CHECK_RV(rv, "other process changes the user PIN", CKR_OK);
+    if (rv == CKR_OK)
+        rv = create_data_object(session);
+    CHECK_RV(rv, "token loaded again", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_RV(encrypt_more(opSession), "SO encryption continues",
+                 CKR_OK);
+    }
+    if (opSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(opSession);
+    shutdown_lib(session);
+}
+
+/* A reload after another process resets the token logs the SO out and ends
+ * its operation on an old public key. */
+static void test_reload_so_reset_ends_op(void)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_SESSION_INFO info;
+
+    printf("--- reload after a reset ends an SO operation ---\n");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = provision(slot);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &opSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_SO, soPin);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = encrypt_start(opSession, key);
+    if (rv == CKR_OK)
+        rv = other_process(slot, init_token);
+    CHECK_RV(rv, "other process resets the token", CKR_OK);
+    if (rv == CKR_OK)
+        rv = create_data_object(session);
+    CHECK_RV(rv, "token loaded again", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_TRUE(funcList->C_GetSessionInfo(session, &info) == CKR_OK &&
+                   info.state == CKS_RW_PUBLIC_SESSION, "SO logged out");
+        CHECK_RV(encrypt_more(opSession), "SO encryption ended",
+                 CKR_OPERATION_NOT_INITIALIZED);
+    }
+    if (opSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(opSession);
+    shutdown_lib(session);
+}
+
+static int soSetPinDestroy;
+
+/* Change the SO PIN as the SO, destroying the public key first if asked. */
+static CK_RV so_set_pin(CK_SLOT_ID slot)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+
+    rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_SO, soPin);
+    if (rv == CKR_OK && soSetPinDestroy)
+        rv = find_key(session, pubId, &key);
+    if (rv == CKR_OK && soSetPinDestroy)
+        rv = funcList->C_DestroyObject(session, key);
+    if (rv == CKR_OK) {
+        rv = funcList->C_SetPIN(session, soPin, sizeof(soPin) - 1, soPin2,
+                                sizeof(soPin2) - 1);
+    }
+    if (session != CK_INVALID_HANDLE) {
+        (void)funcList->C_Logout(session);
+        (void)funcList->C_CloseSession(session);
+    }
+    return rv;
+}
+
+/* With no user PIN, a reload that logs the SO out after a foreign SO PIN
+ * change ends its operation on a key destroyed here or by the other process. */
+static void test_reload_so_logout_ends_destroyed_op(int local)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_SESSION_INFO info;
+
+    printf("--- reload after an SO PIN change ends an operation on a key "
+           "destroyed %s ---\n", local ? "here" : "elsewhere");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = init_token(slot);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &opSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_SO, soPin);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = encrypt_start(opSession, key);
+    if (rv == CKR_OK && local)
+        rv = funcList->C_DestroyObject(session, key);
+    if (rv == CKR_OK) {
+        soSetPinDestroy = !local;
+        rv = other_process(slot, so_set_pin);
+    }
+    CHECK_RV(rv, "other process changes the SO PIN", CKR_OK);
+    if (rv == CKR_OK)
+        rv = create_data_object(session);
+    CHECK_RV(rv, "token loaded again", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_TRUE(funcList->C_GetSessionInfo(session, &info) == CKR_OK &&
+                   info.state == CKS_RW_PUBLIC_SESSION, "SO logged out");
+        CHECK_RV(encrypt_more(opSession), "SO encryption ended",
+                 CKR_OPERATION_NOT_INITIALIZED);
+    }
+    if (opSession != CK_INVALID_HANDLE)
+        (void)funcList->C_CloseSession(opSession);
+    shutdown_lib(session);
+}
+
+/* A reload after another process empties the user PIN logs the user out and
+ * ends operations on keys decoded under the old PIN. */
+static void test_reload_logout_empty_pin(int destroy)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE opSession = CK_INVALID_HANDLE;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+
+    printf("--- reload to an empty PIN ends operations%s ---\n",
+           destroy ? " on a destroyed key" : "");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = provision(slot);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &opSession);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_USER, userPin);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = encrypt_start(opSession, key);
+    if (rv == CKR_OK && destroy)
+        rv = funcList->C_DestroyObject(session, key);
+    if (rv == CKR_OK) {
+        rv = other_process_set_pin(slot, userPin, sizeof(userPin) - 1,
+                                   (byte*)"", 0);
+    }
+    if (rv == CKR_PIN_LEN_RANGE) {
+        printf("SKIP: empty user PIN not allowed\n");
+        if (opSession != CK_INVALID_HANDLE)
+            (void)funcList->C_CloseSession(opSession);
+        shutdown_lib(session);
+        return;
+    }
+    CHECK_RV(rv, "other process empties the user PIN", CKR_OK);
+    if (rv == CKR_OK)
+        rv = create_data_object(session);
+    CHECK_RV(rv, "token loaded again", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_RV(encrypt_more(opSession), "encryption ended by the reload",
+                 CKR_OPERATION_NOT_INITIALIZED);
+        if (!destroy) {
+            CHECK_RV(check_aes_key(session, pubId),
+                     "public key usable without login", CKR_OK);
+        }
     }
     if (opSession != CK_INVALID_HANDLE)
         (void)funcList->C_CloseSession(opSession);
@@ -668,6 +1234,45 @@ static void test_so_logout_after_init_pin(void)
     if (rv == CKR_OK)
         rv = check_aes_key(session, pubId);
     CHECK_RV(rv, "public key usable with the reset user PIN", CKR_OK);
+    shutdown_lib(session);
+}
+
+/* A public session C_SetPIN to an empty PIN leaves the keys decoded, as a
+ * load of a token with an empty user PIN does. */
+static void test_public_set_pin_empty(void)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key;
+
+    printf("--- public session C_SetPIN to an empty PIN ---\n");
+    cleanup_test_files();
+    rv = restart(&slot);
+    if (rv == CKR_OK)
+        rv = provision(slot);
+    if (rv == CKR_OK)
+        rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session, CKU_USER, userPin);
+    if (rv == CKR_OK)
+        rv = create_aes_key(session, CK_FALSE, pubId, &key);
+    if (rv == CKR_OK)
+        rv = funcList->C_Logout(session);
+    if (rv == CKR_OK) {
+        rv = funcList->C_SetPIN(session, userPin, sizeof(userPin) - 1,
+                                (CK_UTF8CHAR_PTR)"", 0);
+    }
+    if (rv == CKR_PIN_LEN_RANGE) {
+        printf("SKIP: empty user PIN not allowed\n");
+        shutdown_lib(session);
+        return;
+    }
+    CHECK_RV(rv, "user PIN emptied from a public session", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_RV(check_aes_key(session, pubId),
+                 "public key usable without login", CKR_OK);
+    }
     shutdown_lib(session);
 }
 
@@ -1281,9 +1886,6 @@ static void test_reload_after_init_token(void)
     CK_SLOT_ID slot = 0;
     CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE key;
-    CK_C_INITIALIZE_ARGS args;
-    pid_t pid;
-    int status = 0;
 
     printf("--- reload after another process resets the token ---\n");
     cleanup_test_files();
@@ -1296,24 +1898,8 @@ static void test_reload_after_init_token(void)
         return;
 
     rv = restart(&slot);
-    if (rv == CKR_OK) {
-        pid = fork();
-        if (pid == 0) {
-            (void)funcList->C_Finalize(NULL);
-            XMEMSET(&args, 0, sizeof(args));
-            args.flags = CKF_OS_LOCKING_OK;
-            if (funcList->C_Initialize(&args) != CKR_OK ||
-                    init_token(slot) != CKR_OK) {
-                _exit(1);
-            }
-            (void)funcList->C_Finalize(NULL);
-            _exit(0);
-        }
-        if (pid < 0 || waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
-                WEXITSTATUS(status) != 0) {
-            rv = CKR_GENERAL_ERROR;
-        }
-    }
+    if (rv == CKR_OK)
+        rv = other_process(slot, init_token);
     CHECK_RV(rv, "other process resets the token", CKR_OK);
     if (rv == CKR_OK)
         rv = open_session(slot, &session);
@@ -2074,8 +2660,21 @@ int main(int argc, char* argv[])
     test_so_logout_ends_ops();
     test_set_pin_ends_ops(0);
     test_set_pin_ends_ops(1);
+    test_user_logout_keeps_keys(0);
+    test_user_logout_keeps_keys(1);
+    test_so_logout_keeps_destroyed_op();
+#if defined(DEBUG_WOLFPKCS11) && !defined(WOLFPKCS11_NSS) && \
+    defined(HAVE_AES_KEYWRAP)
+    test_logout_during_private_wrap(WRAP_RACE_SET_PIN);
+    test_logout_during_private_wrap(WRAP_RACE_DESTROY);
+    test_logout_during_private_wrap(WRAP_RACE_DESTROYING);
+#ifdef TEST_THREADS
+    test_logout_during_private_wrap(WRAP_RACE_REMOVED);
+#endif
+#endif
 #endif
     test_so_logout_after_init_pin();
+    test_public_set_pin_empty();
 #ifdef HAVE_AES_KEYWRAP
     test_undecoded_token_key();
 #endif
@@ -2089,6 +2688,13 @@ int main(int argc, char* argv[])
     test_reload_after_init_token();
 #ifdef HAVE_AES_CBC
     test_reload_ends_destroyed_op();
+    test_reload_keeps_so_op(0);
+    test_reload_keeps_so_op(1);
+    test_reload_so_reset_ends_op();
+    test_reload_so_logout_ends_destroyed_op(1);
+    test_reload_so_logout_ends_destroyed_op(0);
+    test_reload_logout_empty_pin(0);
+    test_reload_logout_empty_pin(1);
 #endif
 #endif
 #ifdef DEBUG_WOLFPKCS11
