@@ -2619,7 +2619,8 @@ static CK_RV CreateObject(WP11_Session* session, CK_ATTRIBUTE_PTR pTemplate,
 }
 
 /* Validate the template for a secret key an operation creates, before any
- * key material is computed for it. */
+ * key material is computed for it. The operation computes the key value, so
+ * the template may not supply a CKA_VALUE. */
 static CK_RV CheckSecretKeyTemplate(CK_ATTRIBUTE_PTR pTemplate,
                                     CK_ULONG ulCount)
 {
@@ -2647,6 +2648,11 @@ static CK_RV CheckSecretKeyTemplate(CK_ATTRIBUTE_PTR pTemplate,
         else if (!WP11_KeyType_IsSecret(*(CK_KEY_TYPE*)attr->pValue)) {
             rv = CKR_TEMPLATE_INCONSISTENT;
         }
+    }
+    if (rv == CKR_OK) {
+        FindAttributeType(pTemplate, ulCount, CKA_VALUE, &attr);
+        if (attr != NULL)
+            rv = CKR_TEMPLATE_INCONSISTENT;
     }
 
     return rv;
@@ -10226,11 +10232,14 @@ CK_RV C_DecryptVerifyUpdate(CK_SESSION_HANDLE hSession,
  * @param  phKey       [out]  Handle to new key object.
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
- *          CKR_ARGUMENTS_BAD when pMechanism, pTemplate or phKey is NULL.
+ *          CKR_ARGUMENTS_BAD when pMechanism, pTemplate or phKey is NULL, or
+ *          ulCount is more than INT_MAX.
  *          CKR_MECHANISM_PARAM_INVALID when mechanism's parameters are not
  *          valid for the operation.
  *          CKR_ATTRIBUTE_VALUE_INVALID when attribute value is not valid for
  *          data type.
+ *          CKR_TEMPLATE_INCONSISTENT when the template names a class or key
+ *          type other than the generated key's, or gives a CKA_VALUE.
  *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
  *          CKR_FUNCTION_FAILED when setting an attribute fails.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
@@ -10264,7 +10273,9 @@ static CK_RV wp11_C_GenerateKey(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GenerateKey", rv);
         return rv;
     }
-    if (pMechanism == NULL || pTemplate == NULL || phKey == NULL) {
+    /* The template is walked with an int index. */
+    if (pMechanism == NULL || pTemplate == NULL || phKey == NULL ||
+            ulCount > (CK_ULONG)INT_MAX) {
         rv = CKR_ARGUMENTS_BAD;
         WOLFPKCS11_LEAVE("C_GenerateKey", rv);
         return rv;
@@ -10346,11 +10357,12 @@ static CK_RV wp11_C_GenerateKey(CK_SESSION_HANDLE hSession,
         int idx;
 
         /* C_GenerateKey always yields a secret key of the mechanism-implied
-         * type. Reject a template that names a different class or key type
-         * rather than letting it override the generated object. Every
-         * occurrence is checked because a later duplicate would otherwise be
-         * applied by SetAttributeValue. The count is bounded to int as
-         * elsewhere so a caller-supplied length cannot drive an over-read. */
+         * type. Reject a template that names a different class or key type,
+         * or supplies a value, rather than letting it override the generated
+         * object. Every occurrence is checked because a later duplicate would
+         * otherwise be applied by SetAttributeValue. The count is bounded to
+         * int as elsewhere so a caller-supplied length cannot drive an
+         * over-read. */
         for (idx = 0; idx < (int)ulCount && rv == CKR_OK; idx++) {
             CK_ATTRIBUTE* attr = &pTemplate[idx];
 
@@ -10367,6 +10379,10 @@ static CK_RV wp11_C_GenerateKey(CK_SESSION_HANDLE hSession,
                     rv = CKR_ATTRIBUTE_VALUE_INVALID;
                 else if (*(CK_KEY_TYPE*)attr->pValue != keyType)
                     rv = CKR_TEMPLATE_INCONSISTENT;
+            }
+            /* The mechanism makes the key value. */
+            else if (attr->type == CKA_VALUE) {
+                rv = CKR_TEMPLATE_INCONSISTENT;
             }
         }
     }
@@ -11953,7 +11969,8 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
  *          CKR_ARGUMENTS_BAD when pMechanism, pWrappedKey, pTemplate or phKey
- *          is NULL, or ulWrappedKeyLen is 0.
+ *          is NULL, ulWrappedKeyLen is 0, or ulAttributeCount is more than
+ *          INT_MAX.
  *          CKR_UNWRAPPING_KEY_HANDLE_INVALID when the unwrapping key handle is
  *          not valid.
  *          CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT when the unwrapping key type
@@ -11964,8 +11981,8 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
  *          valid key.
  *          CKR_OK on success.
  *          CKR_TEMPLATE_INCONSISTENT when the template's key type cannot be
- *          unwrapped, or the template's CKA_EC_PARAMS names another curve
- *          than the wrapped EC key.
+ *          unwrapped, the template gives a CKA_VALUE, or the template's
+ *          CKA_EC_PARAMS names another curve than the wrapped EC key.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
  *          type of operation.
  */
@@ -12081,6 +12098,11 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
 
     rv = CHECK_WRAPPABLE(keyClass, keyType);
     if (rv != CKR_OK)
+        return CKR_TEMPLATE_INCONSISTENT;
+
+    /* The key value comes from the wrapped key, not the template. */
+    FindAttributeType(pTemplate, ulAttributeCount, CKA_VALUE, &attr);
+    if (attr != NULL)
         return CKR_TEMPLATE_INCONSISTENT;
 
     if (!CK_ULONG_FITS_WORD32(ulWrappedKeyLen))
@@ -12696,7 +12718,8 @@ static int ConcatCutsProtectedKey(WP11_Object* key, CK_ULONG off,
  *          CKR_TEMPLATE_INCOMPLETE when an AES key has no CKA_VALUE_LEN and
  *          is concatenated, or the derived length is not an AES key size.
  *          CKR_TEMPLATE_INCONSISTENT when the template asks for a key that is
- *          less protected than the base key or the concatenated key.
+ *          less protected than the base key or the concatenated key, or gives
+ *          a CKA_VALUE.
  *          CKR_USER_NOT_LOGGED_IN when a token key value is not decoded.
  *          CKR_OK on success.
  */
@@ -12712,7 +12735,6 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
     CK_RV rv = CKR_OK;
     WP11_Session* session;
     WP11_Object* obj = NULL;
-    CK_ATTRIBUTE* valueAttr = NULL;
 #ifdef WP11_DERIVE_SECRET_KEY
     /* The CKM_CONCATENATE_BASE_AND_KEY second key or the HKDF salt key. */
     WP11_Object* otherKey = NULL;
@@ -12827,11 +12849,6 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
                            CKO_SECRET_KEY);
     if (rv == CKR_OK)
         rv = CheckSecretKeyTemplate(pTemplate, ulAttributeCount);
-    if (rv == CKR_OK) {
-        FindAttributeType(pTemplate, ulAttributeCount, CKA_VALUE, &valueAttr);
-        if (valueAttr != NULL)
-            rv = CKR_TEMPLATE_INCONSISTENT;
-    }
     if (rv != CKR_OK)
         return rv;
 
@@ -14107,8 +14124,9 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
 #ifdef WOLFPKCS11_MLKEM
     if (WP11_Session_Get(hSession, &session) != 0)
         return CKR_SESSION_HANDLE_INVALID;
+    /* The template is walked with an int index. */
     if (pMechanism == NULL || pTemplate == NULL || phKey == NULL ||
-        pulCiphertextLen == NULL)
+        pulCiphertextLen == NULL || ulAttributeCount > (CK_ULONG)INT_MAX)
         return CKR_ARGUMENTS_BAD;
 
     ret = WP11_Object_Find(session, hPublicKey, &pubObj);
@@ -14254,8 +14272,9 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
 #ifdef WOLFPKCS11_MLKEM
     if (WP11_Session_Get(hSession, &session) != 0)
         return CKR_SESSION_HANDLE_INVALID;
+    /* The template is walked with an int index. */
     if (pMechanism == NULL || pCiphertext == NULL || pTemplate == NULL ||
-        phKey == NULL)
+        phKey == NULL || ulAttributeCount > (CK_ULONG)INT_MAX)
         return CKR_ARGUMENTS_BAD;
 
     ret = WP11_Object_Find(session, hPrivateKey, &privObj);
