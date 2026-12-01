@@ -12301,8 +12301,19 @@ static void GetBaseProtection(WP11_Object* obj, CK_BBOOL* sensitive,
         *extractable = CK_TRUE;
 }
 
+static CK_BBOOL KeyWrapTrusted(WP11_Object* obj)
+{
+    CK_BBOOL trusted = CK_FALSE;
+    CK_ULONG len = sizeof(CK_BBOOL);
+
+    if (WP11_Object_GetAttr(obj, CKA_WRAP_WITH_TRUSTED, &trusted, &len) != 0)
+        trusted = CK_FALSE;
+    return trusted;
+}
+
 static int ApplyBaseProtection(WP11_Object* obj, CK_BBOOL baseSensitive,
-                               CK_BBOOL baseExtractable)
+                               CK_BBOOL baseExtractable,
+                               CK_BBOOL baseWrapTrusted)
 {
     CK_BBOOL bbTrue = CK_TRUE;
     CK_BBOOL bbFalse = CK_FALSE;
@@ -12313,6 +12324,10 @@ static int ApplyBaseProtection(WP11_Object* obj, CK_BBOOL baseSensitive,
     if (ret == 0 && baseExtractable == CK_FALSE) {
         ret = WP11_Object_SetAttr(obj, CKA_EXTRACTABLE, &bbFalse,
                                   sizeof(bbFalse));
+    }
+    if (ret == 0 && baseWrapTrusted == CK_TRUE) {
+        ret = WP11_Object_SetAttr(obj, CKA_WRAP_WITH_TRUSTED, &bbTrue,
+                                  sizeof(bbTrue));
     }
     return ret;
 }
@@ -12336,12 +12351,16 @@ static int TemplateBoolIs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
 
 static CK_RV CheckDeriveProtection(CK_ATTRIBUTE_PTR pTemplate,
                                    CK_ULONG ulCount, CK_BBOOL baseSensitive,
-                                   CK_BBOOL baseExtractable)
+                                   CK_BBOOL baseExtractable,
+                                   CK_BBOOL baseWrapTrusted)
 {
     if ((baseSensitive == CK_TRUE &&
             TemplateBoolIs(pTemplate, ulCount, CKA_SENSITIVE, CK_FALSE)) ||
             (baseExtractable == CK_FALSE &&
-            TemplateBoolIs(pTemplate, ulCount, CKA_EXTRACTABLE, CK_TRUE))) {
+            TemplateBoolIs(pTemplate, ulCount, CKA_EXTRACTABLE, CK_TRUE)) ||
+            (baseWrapTrusted == CK_TRUE &&
+            TemplateBoolIs(pTemplate, ulCount, CKA_WRAP_WITH_TRUSTED,
+                           CK_FALSE))) {
         return CKR_TEMPLATE_INCONSISTENT;
     }
     return CKR_OK;
@@ -12412,7 +12431,8 @@ static int DerivedKeyTooShort(CK_BBOOL baseSensitive, CK_BBOOL baseExtractable,
 static int SetKeyExtract(WP11_Session* session, byte* ptr, CK_ULONG length,
                          CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulAttributeCount,
                          CK_BBOOL isMac, CK_BBOOL baseSensitive,
-                         CK_BBOOL baseExtractable, CK_BBOOL baseAlwaysSensitive,
+                         CK_BBOOL baseExtractable, CK_BBOOL baseWrapTrusted,
+                         CK_BBOOL baseAlwaysSensitive,
                          CK_BBOOL baseNeverExtractable, WP11_Object** key)
 {
     WP11_Object* secret = NULL;
@@ -12427,7 +12447,8 @@ static int SetKeyExtract(WP11_Session* session, byte* ptr, CK_ULONG length,
                             CKO_SECRET_KEY, &secret);
     if (ret != 0)
         return ret;
-    ret = ApplyBaseProtection(secret, baseSensitive, baseExtractable);
+    ret = ApplyBaseProtection(secret, baseSensitive, baseExtractable,
+                              baseWrapTrusted);
     if (ret != 0) {
         WP11_Object_Free(secret);
         return CKR_FUNCTION_FAILED;
@@ -12536,6 +12557,7 @@ static int Tls12_Extract_Keys(WP11_Session* session,
                             CK_ATTRIBUTE_PTR pTemplate,
                             CK_ULONG ulAttributeCount, byte* derivedKey,
                             CK_BBOOL baseSensitive, CK_BBOOL baseExtractable,
+                            CK_BBOOL baseWrapTrusted,
                             CK_BBOOL baseAlwaysSensitive,
                             CK_BBOOL baseNeverExtractable, int* used)
 {
@@ -12572,8 +12594,8 @@ static int Tls12_Extract_Keys(WP11_Session* session,
                 (i < 2) ? macTmpl : pTemplate,
                 (i < 2) ? macCnt : ulAttributeCount,
                 (i < 2) ? CK_TRUE : CK_FALSE,
-                baseSensitive, baseExtractable, baseAlwaysSensitive,
-                baseNeverExtractable, &keys[i]);
+                baseSensitive, baseExtractable, baseWrapTrusted,
+                baseAlwaysSensitive, baseNeverExtractable, &keys[i]);
         ptr += length;
     }
     XFREE(macTmpl, NULL, DYNAMIC_TYPE_TMP_BUFFER);
@@ -12907,10 +12929,6 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
                  * takes the salt key's protection as it does that of the
                  * second key of CKM_CONCATENATE_BASE_AND_KEY. */
                 otherKey = saltObj;
-                bLen = sizeof(CK_BBOOL);
-                if (WP11_Object_GetAttr(saltObj, CKA_WRAP_WITH_TRUSTED,
-                        &otherState, &bLen) == 0 && otherState == CK_TRUE)
-                    wrapTrusted = CK_TRUE;
 #endif
             }
 
@@ -13050,8 +13068,10 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
             keyMat->hServerKey = CK_INVALID_HANDLE;
 #ifndef WOLFPKCS11_LEGACY_DERIVE_NO_INHERIT
             GetBaseProtection(obj, &baseSensitive, &baseExtractable);
+            wrapTrusted = KeyWrapTrusted(obj);
             rv = CheckDeriveProtection(pTemplate, ulAttributeCount,
-                                       baseSensitive, baseExtractable);
+                                       baseSensitive, baseExtractable,
+                                       wrapTrusted);
             if (rv != CKR_OK)
                 return rv;
 #endif
@@ -13135,7 +13155,7 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
                                          keyBits / 8, ivBits / 8, pTemplate,
                                          ulAttributeCount, derivedKey,
                                          baseSensitive, baseExtractable,
-                                         baseAlwaysSensitive,
+                                         wrapTrusted, baseAlwaysSensitive,
                                          baseNeverExtractable, &used);
             }
 #ifndef WOLFPKCS11_LEGACY_DERIVE_NO_INHERIT
@@ -13329,15 +13349,6 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
 #endif
             dataOnly = pMechanism->mechanism == CKM_CONCATENATE_DATA_AND_BASE &&
                        reqLen <= addLen;
-            bLen = sizeof(CK_BBOOL);
-            if (WP11_Object_GetAttr(obj, CKA_WRAP_WITH_TRUSTED, &wrapTrusted,
-                                    &bLen) != 0)
-                wrapTrusted = CK_FALSE;
-            bLen = sizeof(CK_BBOOL);
-            if (otherKey != NULL && WP11_Object_GetAttr(otherKey,
-                    CKA_WRAP_WITH_TRUSTED, &otherState, &bLen) == 0 &&
-                    otherState == CK_TRUE)
-                wrapTrusted = CK_TRUE;
 
             keyLen = (word32)reqLen;
             derivedKey = (byte*)XMALLOC(keyLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
@@ -13366,8 +13377,12 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
         if (inherit) {
             /* A data object base is readable and its CKA_EXTRACTABLE reads
              * CK_FALSE, so only an HKDF salt key protects the derived key. */
-            if (WP11_Object_GetClass(obj) != CKO_DATA)
+            if (WP11_Object_GetClass(obj) != CKO_DATA) {
                 GetBaseProtection(obj, &baseSensitive, &baseExtractable);
+                wrapTrusted = KeyWrapTrusted(obj);
+            }
+            if (otherKey != NULL && KeyWrapTrusted(otherKey) == CK_TRUE)
+                wrapTrusted = CK_TRUE;
             bLen = sizeof(CK_BBOOL);
             if (otherKey != NULL && WP11_Object_GetAttr(otherKey,
                     CKA_SENSITIVE, &otherState, &bLen) == 0 &&
@@ -13420,7 +13435,8 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
 #ifndef WOLFPKCS11_LEGACY_DERIVE_NO_INHERIT
         if (rv == CKR_OK) {
             rv = CheckDeriveProtection(pTemplate, ulAttributeCount,
-                                       baseSensitive, baseExtractable);
+                                       baseSensitive, baseExtractable,
+                                       wrapTrusted);
         }
 #endif
 #if !defined(NO_AES) && !defined(WOLFPKCS11_NSS)
@@ -13442,14 +13458,9 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
         if (rv == CKR_OK) {
             /* obj now refers to the newly created derived key. */
             /* A derived key defaults to its base key's protection. */
-            if (ApplyBaseProtection(obj, baseSensitive, baseExtractable) != 0)
+            if (ApplyBaseProtection(obj, baseSensitive, baseExtractable,
+                                    wrapTrusted) != 0)
                 rv = CKR_FUNCTION_FAILED;
-            if (rv == CKR_OK && wrapTrusted == CK_TRUE) {
-                CK_BBOOL bbTrue = CK_TRUE;
-                if (WP11_Object_SetAttr(obj, CKA_WRAP_WITH_TRUSTED, &bbTrue,
-                                        sizeof(bbTrue)) != 0)
-                    rv = CKR_FUNCTION_FAILED;
-            }
             if (rv != CKR_OK)
                 WP11_Object_Free(obj);
         }
