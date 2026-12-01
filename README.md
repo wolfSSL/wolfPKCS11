@@ -402,7 +402,10 @@ versions may need to update templates or error-handling:
   `CKA_ALWAYS_SENSITIVE`, `CKA_NEVER_EXTRACTABLE` and
   `CKA_WRAP_WITH_TRUSTED` now carry over to the derived key as those of the
   second concatenation key do. A `CKO_DATA` base object is readable, so a
-  key derived from one takes only the salt key's protection. NSS builds and
+  key derived from one takes only the salt key's protection. A template that
+  sets `CKA_WRAP_WITH_TRUSTED` to `CK_FALSE` under a base key that has it is
+  refused the same way, and one that leaves it out gets it from the base key.
+  Released versions did not pass it on from any derive. NSS builds and
   builds with `WOLFPKCS11_LEGACY_DERIVE_NO_INHERIT` are unchanged.
 - `C_DeriveKey` returns `CKR_ATTRIBUTE_VALUE_INVALID` and creates no key when
   a key derived from a sensitive or non-extractable key would be shorter than

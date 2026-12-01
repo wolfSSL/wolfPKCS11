@@ -416,6 +416,18 @@ static void tls_key_mat_init(CK_TLS12_KEY_MAT_PARAMS* params,
     params->prfHashMechanism = CKM_SHA256;
 }
 
+static void tls_master_params_init(CK_TLS12_MASTER_KEY_DERIVE_PARAMS* params,
+                                   CK_VERSION* version)
+{
+    XMEMSET(params, 0, sizeof(*params));
+    params->RandomInfo.pClientRandom = clientRandom;
+    params->RandomInfo.ulClientRandomLen = sizeof(clientRandom);
+    params->RandomInfo.pServerRandom = serverRandom;
+    params->RandomInfo.ulServerRandomLen = sizeof(serverRandom);
+    params->pVersion = version;
+    params->prfHashMechanism = CKM_SHA256;
+}
+
 static CK_RV tls_key_mat_derive(CK_SESSION_HANDLE session,
                                 CK_OBJECT_HANDLE base,
                                 CK_TLS12_KEY_MAT_PARAMS* params,
@@ -1278,13 +1290,7 @@ static int test_tls_master_tied_from_creation(CK_SESSION_HANDLE session)
                                    sizeof(*preMasterTmpl), &preMasterKey);
     CHECK_CKR(ret, "create protected TLS pre-master secret");
 
-    XMEMSET(&masterParams, 0, sizeof(masterParams));
-    masterParams.RandomInfo.pClientRandom = clientRandom;
-    masterParams.RandomInfo.ulClientRandomLen = sizeof(clientRandom);
-    masterParams.RandomInfo.pServerRandom = serverRandom;
-    masterParams.RandomInfo.ulServerRandomLen = sizeof(serverRandom);
-    masterParams.pVersion = &version;
-    masterParams.prfHashMechanism = CKM_SHA256;
+    tls_master_params_init(&masterParams, &version);
     ret = funcList->C_DeriveKey(session, &masterMech, preMasterKey,
                                 masterTmpl,
                                 sizeof(masterTmpl) / sizeof(*masterTmpl),
@@ -1528,13 +1534,7 @@ static int test_tls_master_version_param(CK_SESSION_HANDLE session)
                              sizeof(preMaster), &base);
     CHECK_CKR(ret, "create TLS pre-master secret");
 
-    XMEMSET(&params, 0, sizeof(params));
-    params.RandomInfo.pClientRandom = clientRandom;
-    params.RandomInfo.ulClientRandomLen = sizeof(clientRandom);
-    params.RandomInfo.pServerRandom = serverRandom;
-    params.RandomInfo.ulServerRandomLen = sizeof(serverRandom);
-    params.pVersion = &version;
-    params.prfHashMechanism = CKM_SHA256;
+    tls_master_params_init(&params, &version);
     ret = derive_generic(session, &mech, base, 48, &derived);
     CHECK_CKR(ret, "TLS 1.2 master secret derive");
     destroy_obj(session, &derived);
@@ -1680,6 +1680,18 @@ cleanup:
 }
 #endif
 
+#if defined(WOLFPKCS11_HKDF) || \
+    (defined(WOLFSSL_HAVE_PRF) && !defined(EXPECT_NO_INHERIT))
+static CK_RV read_bool(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj,
+                       CK_ATTRIBUTE_TYPE type, CK_BBOOL* value)
+{
+    CK_ATTRIBUTE tmpl[] = { { type, value, sizeof(*value) } };
+
+    *value = 0xAA;
+    return funcList->C_GetAttributeValue(session, obj, tmpl, 1);
+}
+#endif
+
 #ifdef WOLFSSL_HAVE_PRF
 static CK_RV read_states(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj,
                          CK_BBOOL* alwaysSensitive, CK_BBOOL* neverExtractable)
@@ -1790,6 +1802,91 @@ cleanup:
     destroy_obj(session, &base);
     return result;
 }
+
+#ifndef EXPECT_NO_INHERIT
+/* A TLS master secret and its key material keep CKA_WRAP_WITH_TRUSTED from
+ * the pre-master secret, and a template clearing it is refused. */
+static int test_tls_keys_keep_wrap_with_trusted(CK_SESSION_HANDLE session)
+{
+    CK_RV ret;
+    CK_OBJECT_HANDLE preMasterKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE master = CK_INVALID_HANDLE;
+    CK_VERSION version = { 3, 3 };
+    CK_TLS12_MASTER_KEY_DERIVE_PARAMS masterParams;
+    CK_MECHANISM masterMech = { CKM_TLS12_MASTER_KEY_DERIVE, &masterParams,
+                                sizeof(masterParams) };
+    CK_TLS12_KEY_MAT_PARAMS params;
+    CK_SSL3_KEY_MAT_OUT out;
+    CK_OBJECT_HANDLE keys[4];
+    CK_BBOOL state;
+    byte preMaster[48];
+    int i;
+    CK_ATTRIBUTE preMasterTmpl[] = {
+        { CKA_CLASS,             &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,          &genericKeyType, sizeof(genericKeyType) },
+        { CKA_PRIVATE,           &ckFalse,        sizeof(ckFalse)        },
+        { CKA_DERIVE,            &ckTrue,         sizeof(ckTrue)         },
+        { CKA_WRAP_WITH_TRUSTED, &ckTrue,         sizeof(ckTrue)         },
+        { CKA_VALUE,             preMaster,       sizeof(preMaster)      },
+    };
+    CK_ATTRIBUTE masterTmpl[] = {
+        { CKA_CLASS,             &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,          &genericKeyType, sizeof(genericKeyType) },
+        { CKA_PRIVATE,           &ckFalse,        sizeof(ckFalse)        },
+        { CKA_DERIVE,            &ckTrue,         sizeof(ckTrue)         },
+        { CKA_WRAP_WITH_TRUSTED, &ckFalse,        sizeof(ckFalse)        },
+    };
+    CK_ULONG masterCnt = sizeof(masterTmpl) / sizeof(*masterTmpl);
+    CK_ATTRIBUTE keyTmpl[] = {
+        { CKA_CLASS,             &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,          &genericKeyType, sizeof(genericKeyType) },
+        { CKA_PRIVATE,           &ckFalse,        sizeof(ckFalse)        },
+        { CKA_WRAP_WITH_TRUSTED, &ckFalse,        sizeof(ckFalse)        },
+    };
+    CK_ULONG keyCnt = sizeof(keyTmpl) / sizeof(*keyTmpl);
+    int result = 0;
+
+    tls_key_mat_init(&params, &out, 256, 128, 0);
+    XMEMSET(preMaster, 0x3a, sizeof(preMaster));
+    tls_master_params_init(&masterParams, &version);
+
+    ret = funcList->C_CreateObject(session, preMasterTmpl,
+                                   sizeof(preMasterTmpl) /
+                                   sizeof(*preMasterTmpl), &preMasterKey);
+    CHECK_CKR(ret, "create wrap-with-trusted pre-master secret");
+    ret = funcList->C_DeriveKey(session, &masterMech, preMasterKey,
+                                masterTmpl, masterCnt, &master);
+    CHECK_RV(ret, CKR_TEMPLATE_INCONSISTENT,
+             "master secret clearing CKA_WRAP_WITH_TRUSTED refused");
+    ret = funcList->C_DeriveKey(session, &masterMech, preMasterKey,
+                                masterTmpl, masterCnt - 1, &master);
+    CHECK_CKR(ret, "TLS master derive from wrap-with-trusted secret");
+    ret = read_bool(session, master, CKA_WRAP_WITH_TRUSTED, &state);
+    CHECK_CKR(ret, "read CKA_WRAP_WITH_TRUSTED of master secret");
+    CHECK_RV(state, CK_TRUE, "master secret keeps CKA_WRAP_WITH_TRUSTED");
+
+    ret = tls_key_mat_derive(session, master, &params, keyTmpl, keyCnt);
+    CHECK_RV(ret, CKR_TEMPLATE_INCONSISTENT,
+             "TLS keys clearing CKA_WRAP_WITH_TRUSTED refused");
+    ret = tls_key_mat_derive(session, master, &params, keyTmpl, keyCnt - 1);
+    CHECK_CKR(ret, "TLS key and MAC derive from wrap-with-trusted master");
+    keys[0] = out.hClientMacSecret;
+    keys[1] = out.hServerMacSecret;
+    keys[2] = out.hClientKey;
+    keys[3] = out.hServerKey;
+    for (i = 0; i < 4; i++) {
+        ret = read_bool(session, keys[i], CKA_WRAP_WITH_TRUSTED, &state);
+        CHECK_CKR(ret, "read CKA_WRAP_WITH_TRUSTED of TLS key");
+        CHECK_RV(state, CK_TRUE, "TLS key keeps CKA_WRAP_WITH_TRUSTED");
+    }
+
+cleanup:
+    destroy_key_mat(session, &out);
+    destroy_obj(session, &master);
+    destroy_obj(session, &preMasterKey);
+    return result;
+}
+#endif
 #endif
 
 #ifdef WOLFPKCS11_HKDF
@@ -1881,15 +1978,6 @@ static void hkdf_salt_key_params(CK_HKDF_PARAMS* params, CK_OBJECT_HANDLE salt)
     params->prfHashMechanism = CKM_SHA256;
     params->ulSaltType = CKF_HKDF_SALT_KEY;
     params->hSaltKey = salt;
-}
-
-static CK_RV read_bool(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj,
-                       CK_ATTRIBUTE_TYPE type, CK_BBOOL* value)
-{
-    CK_ATTRIBUTE tmpl[] = { { type, value, sizeof(*value) } };
-
-    *value = 0xAA;
-    return funcList->C_GetAttributeValue(session, obj, tmpl, 1);
 }
 
 static CK_RV read_value(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj,
@@ -2085,6 +2173,14 @@ static int test_hkdf_salt_key_protection(CK_SESSION_HANDLE session)
     CK_BBOOL state;
     CK_HKDF_PARAMS params;
     CK_MECHANISM mech = { CKM_HKDF_DERIVE, &params, sizeof(params) };
+    CK_ULONG keyLen = 32;
+    CK_ATTRIBUTE clearTmpl[] = {
+        { CKA_CLASS,             &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,          &genericKeyType, sizeof(genericKeyType) },
+        { CKA_PRIVATE,           &ckFalse,        sizeof(ckFalse)        },
+        { CKA_VALUE_LEN,         &keyLen,         sizeof(keyLen)         },
+        { CKA_WRAP_WITH_TRUSTED, &ckFalse,        sizeof(ckFalse)        },
+    };
     int result = 0;
 
     XMEMSET(saltValue, 0xc3, sizeof(saltValue));
@@ -2148,6 +2244,14 @@ static int test_hkdf_salt_key_protection(CK_SESSION_HANDLE session)
     CHECK_CKR(ret, "read CKA_WRAP_WITH_TRUSTED of key from salt");
     CHECK_RV(state, CK_TRUE,
              "key from wrap-with-trusted salt key needs trusted wrap");
+    destroy_obj(session, &derived);
+    ret = funcList->C_DeriveKey(session, &mech, base, clearTmpl,
+                                sizeof(clearTmpl) / sizeof(*clearTmpl),
+                                &derived);
+    CHECK_RV(ret, CKR_TEMPLATE_INCONSISTENT,
+             "key clearing wrap-with-trusted of salt key refused");
+    CHECK_RV(derived, CK_INVALID_HANDLE,
+             "no key from refused wrap-with-trusted salt derive");
 
 cleanup:
     destroy_obj(session, &derived);
@@ -2488,6 +2592,10 @@ static int kdf_tls_derive_test(void)
 #ifdef WOLFSSL_HAVE_PRF
     if (test_tls_key_states_follow_base(session) != 0)
         result = -1;
+#ifndef EXPECT_NO_INHERIT
+    if (test_tls_keys_keep_wrap_with_trusted(session) != 0)
+        result = -1;
+#endif
 #endif
 #if defined(WOLFSSL_HAVE_PRF) && defined(WOLFPKCS11_NSS)
     if (test_session_hash_required(session) != 0)
