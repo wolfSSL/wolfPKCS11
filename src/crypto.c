@@ -10232,11 +10232,14 @@ CK_RV C_DecryptVerifyUpdate(CK_SESSION_HANDLE hSession,
  * @param  phKey       [out]  Handle to new key object.
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
- *          CKR_ARGUMENTS_BAD when pMechanism, pTemplate or phKey is NULL.
+ *          CKR_ARGUMENTS_BAD when pMechanism, pTemplate or phKey is NULL, or
+ *          ulCount is more than INT_MAX.
  *          CKR_MECHANISM_PARAM_INVALID when mechanism's parameters are not
  *          valid for the operation.
  *          CKR_ATTRIBUTE_VALUE_INVALID when attribute value is not valid for
  *          data type.
+ *          CKR_TEMPLATE_INCONSISTENT when the template names a class or key
+ *          type other than the generated key's, or gives a CKA_VALUE.
  *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
  *          CKR_FUNCTION_FAILED when setting an attribute fails.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
@@ -11966,7 +11969,8 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
  *          CKR_ARGUMENTS_BAD when pMechanism, pWrappedKey, pTemplate or phKey
- *          is NULL, or ulWrappedKeyLen is 0.
+ *          is NULL, ulWrappedKeyLen is 0, or ulAttributeCount is more than
+ *          INT_MAX.
  *          CKR_UNWRAPPING_KEY_HANDLE_INVALID when the unwrapping key handle is
  *          not valid.
  *          CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT when the unwrapping key type
@@ -11977,8 +11981,8 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
  *          valid key.
  *          CKR_OK on success.
  *          CKR_TEMPLATE_INCONSISTENT when the template's key type cannot be
- *          unwrapped, or the template's CKA_EC_PARAMS names another curve
- *          than the wrapped EC key.
+ *          unwrapped, the template gives a CKA_VALUE, or the template's
+ *          CKA_EC_PARAMS names another curve than the wrapped EC key.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
  *          type of operation.
  */
@@ -12692,7 +12696,8 @@ static int ConcatCutsProtectedKey(WP11_Object* key, CK_ULONG off,
  *          CKR_TEMPLATE_INCOMPLETE when an AES key has no CKA_VALUE_LEN and
  *          is concatenated, or the derived length is not an AES key size.
  *          CKR_TEMPLATE_INCONSISTENT when the template asks for a key that is
- *          less protected than the base key or the concatenated key.
+ *          less protected than the base key or the concatenated key, or gives
+ *          a CKA_VALUE.
  *          CKR_USER_NOT_LOGGED_IN when a token key value is not decoded.
  *          CKR_OK on success.
  */
