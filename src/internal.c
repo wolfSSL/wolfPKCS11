@@ -24644,15 +24644,18 @@ static int wp11_AesKeyUnwrapRaw(Aes* aes, const unsigned char* in, word32 inSz,
 }
 
 /* RFC 5649 AIV fixed prefix. */
-static const unsigned char wp11_kwp_aiv[4] = { 0xA6, 0x59, 0x59, 0xA6 };
+static const unsigned char wp11_kwp_aiv[WP11_KWP_AIV_SZ] = {
+    0xA6, 0x59, 0x59, 0xA6
+};
 
 /**
  * AES Key Wrap with Padding (RFC 5649) - wrap direction.
  * Wraps plainSz (>= 1) bytes from plain into enc. On success *encSz is set to
- * the wrapped length, roundup8(plainSz) + 8 bytes.
+ * the wrapped length, roundup8(plainSz) + 8 bytes. A NULL prefix means the
+ * default AIV prefix.
  */
-static int wp11_AesKeyWrapPad_Wrap(Aes* aes, unsigned char* plain,
-        word32 plainSz, unsigned char* enc, word32* encSz)
+static int wp11_AesKeyWrapPad_Wrap(Aes* aes, const unsigned char* prefix,
+        unsigned char* plain, word32 plainSz, unsigned char* enc, word32* encSz)
 {
     int ret = 0;
     word32 padded = (plainSz + KEYWRAP_BLOCK_SIZE - 1) &
@@ -24671,8 +24674,8 @@ static int wp11_AesKeyWrapPad_Wrap(Aes* aes, unsigned char* plain,
             ret = MEMORY_E;
     }
     if (ret == 0) {
-        /* AIV = A65959A6 || MLI (big-endian 32-bit plaintext length). */
-        XMEMCPY(aiv, wp11_kwp_aiv, sizeof(wp11_kwp_aiv));
+        /* AIV = prefix || MLI (big-endian 32-bit plaintext length). */
+        XMEMCPY(aiv, prefix != NULL ? prefix : wp11_kwp_aiv, WP11_KWP_AIV_SZ);
         aiv[4] = (unsigned char)(plainSz >> 24);
         aiv[5] = (unsigned char)(plainSz >> 16);
         aiv[6] = (unsigned char)(plainSz >> 8);
@@ -24716,7 +24719,9 @@ int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
     int ret;
     WP11_KeyWrapParams *wrap = &session->params.kw;
 
-    ret = wp11_AesKeyWrapPad_Wrap(&wrap->aes, plain, plainSz, enc, encSz);
+    ret = wp11_AesKeyWrapPad_Wrap(&wrap->aes,
+        wrap->ivSz == WP11_KWP_AIV_SZ ? wrap->iv : NULL, plain, plainSz, enc,
+        encSz);
     wp11_AesFree(&wrap->aes);
     session->init = 0;
     return ret;
@@ -24725,10 +24730,10 @@ int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
 /**
  * AES Key Wrap with Padding (RFC 5649) - unwrap direction.
  * Recovers the original plaintext from enc into dec. On success *decSz is set to
- * the recovered plaintext length.
+ * the recovered plaintext length. A NULL prefix means the default AIV prefix.
  */
-static int wp11_AesKeyWrapPad_Unwrap(Aes* aes, unsigned char* enc,
-        word32 encSz, unsigned char* dec, word32* decSz)
+static int wp11_AesKeyWrapPad_Unwrap(Aes* aes, const unsigned char* prefix,
+        unsigned char* enc, word32 encSz, unsigned char* dec, word32* decSz)
 {
     int ret = 0;
     unsigned char aiv[KEYWRAP_BLOCK_SIZE];
@@ -24762,7 +24767,8 @@ static int wp11_AesKeyWrapPad_Unwrap(Aes* aes, unsigned char* enc,
 
     if (ret == 0) {
         /* Verify the AIV prefix and recover the message length indicator. */
-        if (XMEMCMP(aiv, wp11_kwp_aiv, sizeof(wp11_kwp_aiv)) != 0)
+        if (XMEMCMP(aiv, prefix != NULL ? prefix : wp11_kwp_aiv,
+                    WP11_KWP_AIV_SZ) != 0)
             bad = 1;
         mli = ((word32)aiv[4] << 24) | ((word32)aiv[5] << 16) |
               ((word32)aiv[6] << 8) | (word32)aiv[7];
@@ -24804,7 +24810,9 @@ int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
     int ret;
     WP11_KeyWrapParams *wrap = &session->params.kw;
 
-    ret = wp11_AesKeyWrapPad_Unwrap(&wrap->aes, enc, encSz, dec, decSz);
+    ret = wp11_AesKeyWrapPad_Unwrap(&wrap->aes,
+        wrap->ivSz == WP11_KWP_AIV_SZ ? wrap->iv : NULL, enc, encSz, dec,
+        decSz);
     if (ret != BUFFER_E) {
         wp11_AesFree(&wrap->aes);
         session->init = 0;
@@ -24847,7 +24855,9 @@ static int wp11_Aes_SetLinkedKey(Aes* aes, WP11_Object* secret,
  *
  * @param  mech    [in]      CKM_AES_KEY_WRAP, CKM_AES_KEY_WRAP_PAD,
  *                           CKM_AES_CBC_PAD or CKM_AES_ECB, as built.
- * @param  iv      [in]      IV of the mechanism, or NULL for none.
+ * @param  iv      [in]      IV of the mechanism, or NULL for none or the
+ *                           default. CKM_AES_KEY_WRAP_PAD takes a 4-byte AIV
+ *                           prefix.
  * @param  secret  [in]      AES key object to wrap with.
  * @param  in      [in]      Key value to wrap.
  * @param  inSz    [in]      Length of key value in bytes.
@@ -24900,7 +24910,7 @@ int WP11_Aes_WrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
                 }
                 break;
             case CKM_AES_KEY_WRAP_PAD:
-                ret = wp11_AesKeyWrapPad_Wrap(aes, in, inSz, out, outSz);
+                ret = wp11_AesKeyWrapPad_Wrap(aes, iv, in, inSz, out, outSz);
                 break;
     #endif
     #ifdef HAVE_AES_CBC
@@ -24955,7 +24965,9 @@ int WP11_Aes_WrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
  *
  * @param  mech    [in]      CKM_AES_KEY_WRAP, CKM_AES_KEY_WRAP_PAD,
  *                           CKM_AES_CBC_PAD or CKM_AES_ECB, as built.
- * @param  iv      [in]      IV of the mechanism, or NULL for none.
+ * @param  iv      [in]      IV of the mechanism, or NULL for none or the
+ *                           default. CKM_AES_KEY_WRAP_PAD takes a 4-byte AIV
+ *                           prefix.
  * @param  secret  [in]      AES key object to unwrap with.
  * @param  in      [in]      Wrapped key.
  * @param  inSz    [in]      Length of wrapped key in bytes.
@@ -25007,7 +25019,8 @@ int WP11_Aes_UnwrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
                 }
                 break;
             case CKM_AES_KEY_WRAP_PAD:
-                ret = wp11_AesKeyWrapPad_Unwrap(aes, in, inSz, out, outSz);
+                ret = wp11_AesKeyWrapPad_Unwrap(aes, iv, in, inSz, out,
+                                                outSz);
                 break;
     #endif
     #ifdef HAVE_AES_CBC

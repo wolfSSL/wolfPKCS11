@@ -341,6 +341,9 @@ C_EXTRA_FLAGS="-DWOLFSSL_PUBLIC_MP -DWC_RSA_DIRECT"
 /* Public-object key encrypted under a key encryption key: IV, key and tag. */
 #define WP11_PUB_KEY_WRAP_SZ           (12 + 32 + 16)
 
+/* RFC 5649 alternative initial value prefix, the CKM_AES_KEY_WRAP_PAD IV. */
+#define WP11_KWP_AIV_SZ                4
+
 /* Operation session has initialized for. */
 #define WP11_INIT_AES_CBC_ENC          0x0001
 #define WP11_INIT_AES_CBC_DEC          0x0002
