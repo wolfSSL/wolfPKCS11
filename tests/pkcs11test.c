@@ -6479,6 +6479,393 @@ static CK_RV test_aes_wrap_unwrap_pad_key(void* args)
     return ret;
 }
 
+#ifndef NO_SHA256
+/* Wrap and unwrap with each AES mechanism while a digest is half done; the
+ * digest must still give the one-shot result. */
+static CK_RV test_wrap_unwrap_keeps_active_op(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte iv[AES_BLOCK_SIZE];
+    CK_MECHANISM mechs[] = {
+        { CKM_AES_KEY_WRAP,     NULL, 0 },
+        { CKM_AES_KEY_WRAP_PAD, NULL, 0 },
+#ifdef HAVE_AES_CBC
+        { CKM_AES_CBC_PAD,      iv,   sizeof(iv) },
+#endif
+#ifdef HAVE_AESECB
+        { CKM_AES_ECB,          NULL, 0 },
+#endif
+    };
+    int mechCnt = (int)(sizeof(mechs) / sizeof(*mechs));
+    CK_MECHANISM digestMech = { CKM_SHA256, NULL, 0 };
+    CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped;
+    byte wrappedKey[48], keyData[32], data[64], exp[32], hash[32];
+    CK_ULONG wrappedKeyLen, hashSz;
+    CK_ULONG keyLen = sizeof(keyData);
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &genericKeyType,   sizeof(genericKeyType)},
+        { CKA_VALUE_LEN,         &keyLen,           sizeof(keyLen)        },
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    int i;
+
+    memset(iv, 9, sizeof(iv));
+    memset(keyData, 7, sizeof(keyData));
+    memset(data, 5, sizeof(data));
+
+    ret = get_aes_128_key(session, NULL, 0, &wrappingKey);
+    if (ret == CKR_OK) {
+        ret = get_generic_key(session, keyData, sizeof(keyData), CK_TRUE,
+                              &key);
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_DigestInit(session, &digestMech);
+        CHECK_CKR(ret, "Digest init for expected hash");
+    }
+    if (ret == CKR_OK) {
+        hashSz = sizeof(exp);
+        ret = funcList->C_Digest(session, data, sizeof(data), exp, &hashSz);
+        CHECK_CKR(ret, "Digest for expected hash");
+    }
+
+    for (i = 0; ret == CKR_OK && i < mechCnt; i++) {
+        unwrapped = CK_INVALID_HANDLE;
+        ret = funcList->C_DigestInit(session, &digestMech);
+        CHECK_CKR(ret, "Digest init before wrap");
+        if (ret == CKR_OK) {
+            ret = funcList->C_DigestUpdate(session, data, 16);
+            CHECK_CKR(ret, "Digest update before wrap");
+        }
+        if (ret == CKR_OK) {
+            wrappedKeyLen = sizeof(wrappedKey);
+            ret = funcList->C_WrapKey(session, &mechs[i], wrappingKey, key,
+                                      wrappedKey, &wrappedKeyLen);
+            CHECK_CKR(ret, "Wrap with a digest active");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_UnwrapKey(session, &mechs[i], wrappingKey,
+                                        wrappedKey, wrappedKeyLen, tmpl,
+                                        tmplCnt, &unwrapped);
+            CHECK_CKR(ret, "Unwrap with a digest active");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_DigestUpdate(session, data + 16,
+                                           sizeof(data) - 16);
+            CHECK_CKR(ret, "Digest update after wrap and unwrap");
+        }
+        if (ret == CKR_OK) {
+            hashSz = sizeof(hash);
+            ret = funcList->C_DigestFinal(session, hash, &hashSz);
+            CHECK_CKR(ret, "Digest final after wrap and unwrap");
+        }
+        if (ret == CKR_OK) {
+            CHECK_COND(hashSz == sizeof(exp) &&
+                       XMEMCMP(hash, exp, sizeof(exp)) == 0, ret,
+                       "Digest unchanged by wrap and unwrap");
+        }
+        if (unwrapped != CK_INVALID_HANDLE)
+            funcList->C_DestroyObject(session, unwrapped);
+    }
+
+    funcList->C_DestroyObject(session, wrappingKey);
+    funcList->C_DestroyObject(session, key);
+
+    return ret;
+}
+#endif /* !NO_SHA256 */
+
+#ifdef HAVE_AES_CBC
+/* Wrap while an encrypt is active and unwrap while a decrypt is active; both
+ * succeed and the AES-CBC operation still gives the one-shot result. */
+static CK_RV test_wrap_unwrap_during_encdec(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte iv[AES_BLOCK_SIZE];
+    CK_MECHANISM wrapMech = { CKM_AES_KEY_WRAP, NULL, 0 };
+    CK_MECHANISM cbcMech = { CKM_AES_CBC, iv, sizeof(iv) };
+    CK_OBJECT_HANDLE aesKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
+    byte wrappedKey[40], keyData[32], plain[32], exp[32], out[32];
+    CK_ULONG wrappedKeyLen, outSz, partSz;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &genericKeyType,   sizeof(genericKeyType)},
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+
+    memset(iv, 9, sizeof(iv));
+    memset(keyData, 7, sizeof(keyData));
+    memset(plain, 3, sizeof(plain));
+
+    ret = get_aes_128_key(session, NULL, 0, &aesKey);
+    if (ret == CKR_OK) {
+        ret = get_generic_key(session, keyData, sizeof(keyData), CK_TRUE,
+                              &key);
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_EncryptInit(session, &cbcMech, aesKey);
+        CHECK_CKR(ret, "AES-CBC encrypt init for expected output");
+    }
+    if (ret == CKR_OK) {
+        outSz = sizeof(exp);
+        ret = funcList->C_Encrypt(session, plain, sizeof(plain), exp, &outSz);
+        CHECK_CKR(ret, "AES-CBC encrypt for expected output");
+    }
+
+    if (ret == CKR_OK) {
+        ret = funcList->C_EncryptInit(session, &cbcMech, aesKey);
+        CHECK_CKR(ret, "AES-CBC encrypt init before wrap");
+    }
+    if (ret == CKR_OK) {
+        outSz = sizeof(out);
+        ret = funcList->C_EncryptUpdate(session, plain, 16, out, &outSz);
+        CHECK_CKR(ret, "AES-CBC encrypt update before wrap");
+    }
+    if (ret == CKR_OK) {
+        wrappedKeyLen = sizeof(wrappedKey);
+        ret = funcList->C_WrapKey(session, &wrapMech, aesKey, key, wrappedKey,
+                                  &wrappedKeyLen);
+        CHECK_CKR(ret, "Wrap with an encrypt active");
+    }
+    if (ret == CKR_OK) {
+        partSz = sizeof(out) - outSz;
+        ret = funcList->C_EncryptUpdate(session, plain + 16, 16, out + outSz,
+                                        &partSz);
+        CHECK_CKR(ret, "AES-CBC encrypt update after wrap");
+        outSz += partSz;
+    }
+    if (ret == CKR_OK) {
+        partSz = sizeof(out) - outSz;
+        ret = funcList->C_EncryptFinal(session, out + outSz, &partSz);
+        CHECK_CKR(ret, "AES-CBC encrypt final after wrap");
+        outSz += partSz;
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(outSz == sizeof(exp) &&
+                   XMEMCMP(out, exp, sizeof(exp)) == 0, ret,
+                   "AES-CBC encrypt unchanged by wrap");
+    }
+
+    if (ret == CKR_OK) {
+        ret = funcList->C_DecryptInit(session, &cbcMech, aesKey);
+        CHECK_CKR(ret, "AES-CBC decrypt init before unwrap");
+    }
+    if (ret == CKR_OK) {
+        outSz = sizeof(out);
+        ret = funcList->C_DecryptUpdate(session, exp, 16, out, &outSz);
+        CHECK_CKR(ret, "AES-CBC decrypt update before unwrap");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &wrapMech, aesKey, wrappedKey,
+                                    wrappedKeyLen, tmpl, tmplCnt, &unwrapped);
+        CHECK_CKR(ret, "Unwrap with a decrypt active");
+    }
+    if (ret == CKR_OK) {
+        partSz = sizeof(out) - outSz;
+        ret = funcList->C_DecryptUpdate(session, exp + 16, 16, out + outSz,
+                                        &partSz);
+        CHECK_CKR(ret, "AES-CBC decrypt update after unwrap");
+        outSz += partSz;
+    }
+    if (ret == CKR_OK) {
+        partSz = sizeof(out) - outSz;
+        ret = funcList->C_DecryptFinal(session, out + outSz, &partSz);
+        CHECK_CKR(ret, "AES-CBC decrypt final after unwrap");
+        outSz += partSz;
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(outSz == sizeof(plain) &&
+                   XMEMCMP(out, plain, sizeof(plain)) == 0, ret,
+                   "AES-CBC decrypt unchanged by unwrap");
+    }
+
+    funcList->C_DestroyObject(session, aesKey);
+    funcList->C_DestroyObject(session, key);
+    if (unwrapped != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, unwrapped);
+
+    return ret;
+}
+#endif /* HAVE_AES_CBC */
+
+/* Wrap a 32-byte secret with each AES mechanism (key wrap with an explicit IV)
+ * like C_Encrypt, unwrap the key wrap blob, and round trip 8 bytes by KWP. */
+static CK_RV test_aes_wrap_matches_encrypt(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte kwIv[KEYWRAP_BLOCK_SIZE];
+    byte iv[AES_BLOCK_SIZE];
+    CK_MECHANISM mechs[] = {
+        { CKM_AES_KEY_WRAP,     kwIv, sizeof(kwIv) },
+        { CKM_AES_KEY_WRAP_PAD, NULL, 0 },
+#ifdef HAVE_AES_CBC
+        { CKM_AES_CBC_PAD,      iv,   sizeof(iv) },
+#endif
+#ifdef HAVE_AESECB
+        { CKM_AES_ECB,          NULL, 0 },
+#endif
+    };
+    int mechCnt = (int)(sizeof(mechs) / sizeof(*mechs));
+    CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE shortKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE shortUnwrapped = CK_INVALID_HANDLE;
+    byte keyData[32], wrappedKey[48], exp[48];
+    CK_ULONG wrappedKeyLen = 0, expLen;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &genericKeyType,   sizeof(genericKeyType)},
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    int i;
+
+    memset(kwIv, 0x5A, sizeof(kwIv));
+    memset(iv, 9, sizeof(iv));
+    for (i = 0; i < (int)sizeof(keyData); i++)
+        keyData[i] = (byte)(i * 7 + 1);
+
+    ret = get_aes_128_key(session, NULL, 0, &wrappingKey);
+    if (ret == CKR_OK) {
+        ret = get_generic_key(session, keyData, sizeof(keyData), CK_TRUE,
+                              &key);
+    }
+    /* Key wrap runs last so its output stays in wrappedKey. */
+    for (i = mechCnt - 1; ret == CKR_OK && i >= 0; i--) {
+        wrappedKeyLen = sizeof(wrappedKey);
+        ret = funcList->C_WrapKey(session, &mechs[i], wrappingKey, key,
+                                  wrappedKey, &wrappedKeyLen);
+        CHECK_CKR(ret, "AES wrap of a known secret");
+        if (ret == CKR_OK) {
+            ret = funcList->C_EncryptInit(session, &mechs[i], wrappingKey);
+            CHECK_CKR(ret, "AES encrypt init with the wrap mechanism");
+        }
+        if (ret == CKR_OK) {
+            expLen = sizeof(exp);
+            ret = funcList->C_Encrypt(session, keyData, sizeof(keyData), exp,
+                                      &expLen);
+            CHECK_CKR(ret, "AES encrypt of the secret's value");
+        }
+        if (ret == CKR_OK) {
+            CHECK_COND(wrappedKeyLen == expLen &&
+                       XMEMCMP(wrappedKey, exp, expLen) == 0, ret,
+                       "AES wrap output equals encrypt output");
+        }
+    }
+
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &mechs[0], wrappingKey,
+                                    wrappedKey, wrappedKeyLen, tmpl, tmplCnt,
+                                    &unwrapped);
+        CHECK_CKR(ret, "AES key unwrap with the wrap IV");
+    }
+    if (ret == CKR_OK)
+        ret = get_generic_key(session, keyData, 8, CK_TRUE, &shortKey);
+    if (ret == CKR_OK) {
+        wrappedKeyLen = sizeof(wrappedKey);
+        ret = funcList->C_WrapKey(session, &mechs[1], wrappingKey, shortKey,
+                                  wrappedKey, &wrappedKeyLen);
+        CHECK_CKR(ret, "AES key wrap with padding of 8 bytes");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(wrappedKeyLen == 2 * KEYWRAP_BLOCK_SIZE, ret,
+                   "8 bytes wrap to two semiblocks");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &mechs[1], wrappingKey,
+                                    wrappedKey, wrappedKeyLen, tmpl, tmplCnt,
+                                    &shortUnwrapped);
+        CHECK_CKR(ret, "AES key unwrap with padding of two semiblocks");
+    }
+
+    funcList->C_DestroyObject(session, wrappingKey);
+    funcList->C_DestroyObject(session, key);
+    if (unwrapped != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, unwrapped);
+    if (shortKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, shortKey);
+    if (shortUnwrapped != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, shortUnwrapped);
+
+    return ret;
+}
+
+/* Bad AES mechanism parameters give CKR_MECHANISM_PARAM_INVALID, and wrapped
+ * keys of a length the mechanism cannot produce CKR_WRAPPED_KEY_LEN_RANGE. */
+static CK_RV test_aes_wrap_bad_params(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte iv[AES_BLOCK_SIZE];
+    CK_MECHANISM badMechs[] = {
+        { CKM_AES_KEY_WRAP,     iv,   4 },
+#ifdef HAVE_AES_CBC
+        { CKM_AES_CBC_PAD,      NULL, 0 },
+#endif
+#ifdef HAVE_AESECB
+        { CKM_AES_ECB,          iv,   sizeof(iv) },
+#endif
+    };
+    int badCnt = (int)(sizeof(badMechs) / sizeof(*badMechs));
+    CK_MECHANISM kwMech = { CKM_AES_KEY_WRAP, NULL, 0 };
+    CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
+    byte keyData[32], wrappedKey[48];
+    CK_ULONG wrappedKeyLen;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &genericKeyType,   sizeof(genericKeyType)},
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    int i;
+
+    memset(iv, 9, sizeof(iv));
+    memset(keyData, 7, sizeof(keyData));
+    memset(wrappedKey, 1, sizeof(wrappedKey));
+
+    ret = get_aes_128_key(session, NULL, 0, &wrappingKey);
+    if (ret == CKR_OK) {
+        ret = get_generic_key(session, keyData, sizeof(keyData), CK_TRUE,
+                              &key);
+    }
+    for (i = 0; ret == CKR_OK && i < badCnt; i++) {
+        wrappedKeyLen = sizeof(wrappedKey);
+        ret = funcList->C_WrapKey(session, &badMechs[i], wrappingKey, key,
+                                  wrappedKey, &wrappedKeyLen);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_PARAM_INVALID,
+                       "AES wrap with bad mechanism parameters");
+        if (ret == CKR_OK) {
+            ret = funcList->C_UnwrapKey(session, &badMechs[i], wrappingKey,
+                                        wrappedKey, sizeof(wrappedKey), tmpl,
+                                        tmplCnt, &unwrapped);
+            CHECK_CKR_FAIL(ret, CKR_MECHANISM_PARAM_INVALID,
+                           "AES unwrap with bad mechanism parameters");
+        }
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &kwMech, wrappingKey, wrappedKey,
+                                    2 * KEYWRAP_BLOCK_SIZE, tmpl, tmplCnt,
+                                    &unwrapped);
+        CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_LEN_RANGE,
+                       "AES key unwrap of two semiblocks");
+    }
+
+    funcList->C_DestroyObject(session, wrappingKey);
+    funcList->C_DestroyObject(session, key);
+    if (unwrapped != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, unwrapped);
+
+    return ret;
+}
+
 static CK_RV test_wrap_unwrap_key(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
@@ -21231,6 +21618,14 @@ static TEST_FUNC testFunc[] = {
 #if defined(HAVE_AES_KEYWRAP) && !defined(WOLFPKCS11_NO_STORE)
     PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_unwrap_key),
     PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_unwrap_pad_key),
+#ifndef NO_SHA256
+    PKCS11TEST_FUNC_SESS_DECL(test_wrap_unwrap_keeps_active_op),
+#endif
+#ifdef HAVE_AES_CBC
+    PKCS11TEST_FUNC_SESS_DECL(test_wrap_unwrap_during_encdec),
+#endif
+    PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_matches_encrypt),
+    PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_bad_params),
     PKCS11TEST_FUNC_SESS_DECL(test_wrap_unwrap_key),
     PKCS11TEST_FUNC_SESS_DECL(test_wrap_key_unextractable),
     PKCS11TEST_FUNC_SESS_DECL(test_wrap_unwrap_op_not_supported),
