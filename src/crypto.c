@@ -3884,6 +3884,45 @@ static CK_RV CancelOperation(WP11_Session* session, int opCategory,
 }
 #endif
 
+#if !defined(NO_AES) && defined(HAVE_AES_KEYWRAP)
+/* RFC 3394 default IV, which some callers pass for CKM_AES_KEY_WRAP_PAD. */
+static const byte kwDefaultIv[KEYWRAP_BLOCK_SIZE] = {
+    0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6
+};
+
+/**
+ * Get the IV of an AES key wrap mechanism.
+ * CKM_AES_KEY_WRAP takes an 8-byte IV. CKM_AES_KEY_WRAP_PAD takes a 4-byte AIV
+ * prefix, or the 8-byte RFC 3394 default IV, which means the default AIV.
+ *
+ * @param  pMechanism  [in]   CKM_AES_KEY_WRAP or CKM_AES_KEY_WRAP_PAD with
+ *                            parameters.
+ * @param  iv          [out]  IV, or NULL for the default.
+ * @param  ivLen       [out]  Length of IV in bytes, 0 for the default.
+ * @return  CKR_MECHANISM_PARAM_INVALID when the parameters are not valid.
+ *          CKR_OK on success.
+ */
+static CK_RV KeyWrapIv(CK_MECHANISM_PTR pMechanism, byte** iv, word32* ivLen)
+{
+    CK_ULONG len = pMechanism->ulParameterLen;
+
+    *iv = NULL;
+    *ivLen = 0;
+    if (pMechanism->pParameter == NULL)
+        return (len == 0) ? CKR_OK : CKR_MECHANISM_PARAM_INVALID;
+    if (pMechanism->mechanism == CKM_AES_KEY_WRAP_PAD &&
+            len == KEYWRAP_BLOCK_SIZE &&
+            XMEMCMP(pMechanism->pParameter, kwDefaultIv, len) == 0)
+        return CKR_OK;
+    if (len != ((pMechanism->mechanism == CKM_AES_KEY_WRAP_PAD) ?
+            WP11_KWP_AIV_SZ : KEYWRAP_BLOCK_SIZE))
+        return CKR_MECHANISM_PARAM_INVALID;
+    *iv = (byte*)pMechanism->pParameter;
+    *ivLen = (word32)len;
+    return CKR_OK;
+}
+#endif
+
 static CK_RV EncryptInit(CK_SESSION_HANDLE hSession,
                     CK_MECHANISM_PTR pMechanism, CK_OBJECT_HANDLE hKey)
 {
@@ -4055,15 +4094,9 @@ static CK_RV EncryptInit(CK_SESSION_HANDLE hSession,
 
             if (type != CKK_AES)
                 return CKR_KEY_TYPE_INCONSISTENT;
-            if (pMechanism->pParameter != NULL) {
-                if (pMechanism->ulParameterLen != 8)
-                    return CKR_MECHANISM_PARAM_INVALID;
-                iv = (byte*)pMechanism->pParameter;
-                ivLen = 8;
-            }
-            else if (pMechanism->ulParameterLen != 0) {
-                return CKR_MECHANISM_PARAM_INVALID;
-            }
+            rv = KeyWrapIv(pMechanism, &iv, &ivLen);
+            if (rv != CKR_OK)
+                return rv;
 
             ret = WP11_Session_SetAesWrapParams(session, iv, ivLen, obj, 1);
             if (ret == BAD_STATE_E)
@@ -5432,15 +5465,9 @@ static CK_RV DecryptInit(CK_SESSION_HANDLE hSession,
 
             if (type != CKK_AES)
                 return CKR_KEY_TYPE_INCONSISTENT;
-            if (pMechanism->pParameter != NULL) {
-                if (pMechanism->ulParameterLen != 8)
-                    return CKR_MECHANISM_PARAM_INVALID;
-                iv = (byte*)pMechanism->pParameter;
-                ivLen = 8;
-            }
-            else if (pMechanism->ulParameterLen != 0) {
-                return CKR_MECHANISM_PARAM_INVALID;
-            }
+            rv = KeyWrapIv(pMechanism, &iv, &ivLen);
+            if (rv != CKR_OK)
+                return rv;
 
             ret = WP11_Session_SetAesWrapParams(session, iv, ivLen, obj, 0);
             if (ret == BAD_STATE_E)
@@ -11593,24 +11620,24 @@ CK_RV C_GenerateKeyPair(CK_SESSION_HANDLE hSession,
  * Get the IV of an AES mechanism that wraps or unwraps a key.
  *
  * @param  pMechanism  [in]   Mechanism with parameters.
- * @param  iv          [out]  IV of the mechanism, NULL when it has none.
+ * @param  iv          [out]  IV of the mechanism, NULL for none or the
+ *                            default. For CKM_AES_KEY_WRAP_PAD it is the
+ *                            4-byte AIV prefix, as in KeyWrapIv().
  * @return  CKR_MECHANISM_PARAM_INVALID when the parameters are not valid.
  *          CKR_MECHANISM_INVALID when the mechanism is not built.
  *          CKR_OK on success.
  */
 static CK_RV AesWrapIv(CK_MECHANISM_PTR pMechanism, byte** iv)
 {
+#ifdef HAVE_AES_KEYWRAP
+    word32 ivLen;
+#endif
+
     switch (pMechanism->mechanism) {
 #ifdef HAVE_AES_KEYWRAP
         case CKM_AES_KEY_WRAP:
         case CKM_AES_KEY_WRAP_PAD:
-            if (pMechanism->pParameter != NULL &&
-                    pMechanism->ulParameterLen != KEYWRAP_BLOCK_SIZE)
-                return CKR_MECHANISM_PARAM_INVALID;
-            if (pMechanism->pParameter == NULL &&
-                    pMechanism->ulParameterLen != 0)
-                return CKR_MECHANISM_PARAM_INVALID;
-            break;
+            return KeyWrapIv(pMechanism, iv, &ivLen);
 #endif
 #ifdef HAVE_AES_CBC
         case CKM_AES_CBC_PAD:

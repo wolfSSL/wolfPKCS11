@@ -6806,6 +6806,7 @@ static CK_RV test_aes_wrap_bad_params(void* args)
     byte iv[AES_BLOCK_SIZE];
     CK_MECHANISM badMechs[] = {
         { CKM_AES_KEY_WRAP,     iv,   4 },
+        { CKM_AES_KEY_WRAP_PAD, iv,   KEYWRAP_BLOCK_SIZE },
 #ifdef HAVE_AES_CBC
         { CKM_AES_CBC_PAD,      NULL, 0 },
 #endif
@@ -6873,6 +6874,152 @@ static CK_RV test_aes_wrap_bad_params(void* args)
         funcList->C_DestroyObject(session, oddKey);
     if (unwrapped != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, unwrapped);
+
+    return ret;
+}
+
+/* Key wrap with padding and the 8-byte RFC 3394 default IV gives the blob
+ * that no parameter gives, and the blob unwraps with that IV. */
+static CK_RV test_aes_wrap_pad_default_iv(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte iv[KEYWRAP_BLOCK_SIZE];
+    CK_MECHANISM mech = { CKM_AES_KEY_WRAP_PAD, iv, sizeof(iv) };
+    CK_MECHANISM defMech = { CKM_AES_KEY_WRAP_PAD, NULL, 0 };
+    CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
+    byte keyData[20], wrappedKey[32], exp[32];
+    CK_ULONG wrappedKeyLen = sizeof(wrappedKey), expLen = sizeof(exp);
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &genericKeyType,   sizeof(genericKeyType)},
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+
+    memset(iv, 0xA6, sizeof(iv));
+    memset(keyData, 0x42, sizeof(keyData));
+    ret = get_aes_128_key(session, NULL, 0, &wrappingKey);
+    if (ret == CKR_OK) {
+        ret = get_generic_key(session, keyData, sizeof(keyData), CK_TRUE,
+                              &key);
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_WrapKey(session, &mech, wrappingKey, key, wrappedKey,
+                                  &wrappedKeyLen);
+        CHECK_CKR(ret, "AES key wrap with padding and the default IV");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_WrapKey(session, &defMech, wrappingKey, key, exp,
+                                  &expLen);
+        CHECK_CKR(ret, "AES key wrap with padding and no parameter");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(wrappedKeyLen == expLen &&
+                   XMEMCMP(wrappedKey, exp, expLen) == 0, ret,
+                   "default IV wrap output equals no parameter output");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &mech, wrappingKey, wrappedKey,
+                                    wrappedKeyLen, tmpl, tmplCnt, &unwrapped);
+        CHECK_CKR(ret, "AES key unwrap with padding and the default IV");
+    }
+
+    funcList->C_DestroyObject(session, wrappingKey);
+    funcList->C_DestroyObject(session, key);
+    if (unwrapped != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, unwrapped);
+
+    return ret;
+}
+
+/* Key wrap with padding and a 4-byte AIV prefix matches C_Encrypt for a 20-byte
+ * and an 8-byte (single block) value, and unwraps only with that prefix. */
+static CK_RV test_aes_wrap_pad_aiv(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte aiv[WP11_KWP_AIV_SZ] = { 0x01, 0x02, 0x03, 0x04 };
+    CK_MECHANISM mech = { CKM_AES_KEY_WRAP_PAD, aiv, sizeof(aiv) };
+    CK_MECHANISM defMech = { CKM_AES_KEY_WRAP_PAD, NULL, 0 };
+    CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
+    byte keyData[20], wrappedKey[32], exp[32];
+    CK_ULONG wrappedKeyLen, expLen;
+    static const CK_ULONG keyLens[] = { 20, 8 };
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,             &secretKeyClass,   sizeof(secretKeyClass)},
+        { CKA_KEY_TYPE,          &genericKeyType,   sizeof(genericKeyType)},
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    CK_ULONG keyLen;
+    int i;
+
+    memset(keyData, 0x42, sizeof(keyData));
+    ret = get_aes_128_key(session, NULL, 0, &wrappingKey);
+    for (i = 0; ret == CKR_OK && i < (int)(sizeof(keyLens) /
+                                           sizeof(*keyLens)); i++) {
+        keyLen = keyLens[i];
+        wrappedKeyLen = sizeof(wrappedKey);
+        expLen = sizeof(exp);
+        ret = get_generic_key(session, keyData, keyLen, CK_TRUE, &key);
+        if (ret == CKR_OK) {
+            ret = funcList->C_WrapKey(session, &mech, wrappingKey, key,
+                                      wrappedKey, &wrappedKeyLen);
+            CHECK_CKR(ret, "AES key wrap with padding and an AIV prefix");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_EncryptInit(session, &mech, wrappingKey);
+            CHECK_CKR(ret, "AES key wrap pad encrypt init with an AIV prefix");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_Encrypt(session, keyData, keyLen, exp, &expLen);
+            CHECK_CKR(ret, "AES key wrap pad encrypt with an AIV prefix");
+        }
+        if (ret == CKR_OK) {
+            CHECK_COND(wrappedKeyLen == expLen &&
+                       XMEMCMP(wrappedKey, exp, expLen) == 0, ret,
+                       "AIV prefix wrap output equals encrypt output");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_UnwrapKey(session, &defMech, wrappingKey,
+                                        wrappedKey, wrappedKeyLen, tmpl,
+                                        tmplCnt, &unwrapped);
+            CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_INVALID,
+                           "AIV prefix blob unwrap with the default prefix");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_UnwrapKey(session, &mech, wrappingKey,
+                                        wrappedKey, wrappedKeyLen, tmpl,
+                                        tmplCnt, &unwrapped);
+            CHECK_CKR(ret, "AIV prefix blob unwrap with the prefix");
+        }
+        if (ret == CKR_OK) {
+            ret = funcList->C_DecryptInit(session, &mech, wrappingKey);
+            CHECK_CKR(ret, "AES key wrap pad decrypt init with an AIV prefix");
+        }
+        if (ret == CKR_OK) {
+            expLen = sizeof(exp);
+            ret = funcList->C_Decrypt(session, wrappedKey, wrappedKeyLen, exp,
+                                      &expLen);
+            CHECK_CKR(ret, "AES key wrap pad decrypt with an AIV prefix");
+        }
+        if (ret == CKR_OK) {
+            CHECK_COND(expLen == keyLen &&
+                       XMEMCMP(exp, keyData, expLen) == 0, ret,
+                       "AIV prefix decrypt recovers the value");
+        }
+        if (key != CK_INVALID_HANDLE)
+            funcList->C_DestroyObject(session, key);
+        if (unwrapped != CK_INVALID_HANDLE)
+            funcList->C_DestroyObject(session, unwrapped);
+        key = CK_INVALID_HANDLE;
+        unwrapped = CK_INVALID_HANDLE;
+    }
+
+    funcList->C_DestroyObject(session, wrappingKey);
 
     return ret;
 }
@@ -21637,6 +21784,8 @@ static TEST_FUNC testFunc[] = {
 #endif
     PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_matches_encrypt),
     PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_bad_params),
+    PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_pad_default_iv),
+    PKCS11TEST_FUNC_SESS_DECL(test_aes_wrap_pad_aiv),
     PKCS11TEST_FUNC_SESS_DECL(test_wrap_unwrap_key),
     PKCS11TEST_FUNC_SESS_DECL(test_wrap_key_unextractable),
     PKCS11TEST_FUNC_SESS_DECL(test_wrap_unwrap_op_not_supported),
