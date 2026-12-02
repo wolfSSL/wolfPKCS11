@@ -6797,8 +6797,8 @@ static CK_RV test_aes_wrap_matches_encrypt(void* args)
     return ret;
 }
 
-/* Bad AES mechanism parameters give CKR_MECHANISM_PARAM_INVALID, and wrapped
- * keys of a length the mechanism cannot produce CKR_WRAPPED_KEY_LEN_RANGE. */
+/* Bad AES mechanism parameters give CKR_MECHANISM_PARAM_INVALID, and lengths
+ * the mechanism cannot take CKR_KEY_SIZE_RANGE or CKR_WRAPPED_KEY_LEN_RANGE. */
 static CK_RV test_aes_wrap_bad_params(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
@@ -6817,6 +6817,7 @@ static CK_RV test_aes_wrap_bad_params(void* args)
     CK_MECHANISM kwMech = { CKM_AES_KEY_WRAP, NULL, 0 };
     CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE oddKey = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
     byte keyData[32], wrappedKey[48];
     CK_ULONG wrappedKeyLen;
@@ -6857,9 +6858,19 @@ static CK_RV test_aes_wrap_bad_params(void* args)
         CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_LEN_RANGE,
                        "AES key unwrap of two semiblocks");
     }
+    if (ret == CKR_OK)
+        ret = get_generic_key(session, keyData, 20, CK_TRUE, &oddKey);
+    if (ret == CKR_OK) {
+        ret = funcList->C_WrapKey(session, &kwMech, wrappingKey, oddKey, NULL,
+                                  &wrappedKeyLen);
+        CHECK_CKR_FAIL(ret, CKR_KEY_SIZE_RANGE,
+                       "AES key wrap length of a 20-byte secret");
+    }
 
     funcList->C_DestroyObject(session, wrappingKey);
     funcList->C_DestroyObject(session, key);
+    if (oddKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, oddKey);
     if (unwrapped != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, unwrapped);
 
