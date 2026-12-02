@@ -8379,6 +8379,35 @@ static int wp11_Token_EncodeObjects(WP11_Token* token, int protect)
     return ret;
 }
 
+#ifndef WOLFPKCS11_NO_STORE
+/**
+ * Decode the token's encrypted objects not decoded yet and the objects
+ * marked undecoded. An object that fails to decode is marked undecoded.
+ *
+ * @param [in, out]  token  Token object.
+ * @param [in]       priv   Whether to decode private objects. NSS builds
+ *                          always do.
+ */
+static void wp11_Token_DecodeObjects(WP11_Token* token, int priv)
+{
+    WP11_Object* object;
+
+#ifdef WOLFPKCS11_NSS
+    (void)priv;
+#endif
+    for (object = token->object; object != NULL; object = object->next) {
+    #ifndef WOLFPKCS11_NSS
+        if (!priv && (wp11_Object_ListFlags(object) & WP11_FLAG_PRIVATE))
+            continue;
+    #endif
+        if (((wp11_Object_IsEncrypted(object) && object->encoded) ||
+                object->undecoded) && wp11_Object_Decode(object) != 0) {
+            object->undecoded = 1;
+        }
+    }
+}
+#endif
+
 /**
  * Get the store type of the record holding an object's key or value data,
  * which is written alongside its WOLFPKCS11_STORE_OBJECT record.
@@ -11651,10 +11680,53 @@ static int wp11_Object_LogoutEnds(WP11_Object* object)
 #endif
 }
 
+/* Keys that stay loaded when a logout or reload ends operations. */
+#define WP11_KEEP_NONE    0
+#define WP11_KEEP_PUB     1
+#define WP11_KEEP_ALL     2
+
+/**
+ * Check whether a logout or reload ends the operations on an object.
+ * Operations on private objects always end.
+ *
+ * @param  object  [in]  Object.
+ * @param  keep    [in]  Keys that stay loaded: WP11_KEEP_*.
+ * @return  1 when the operations end, 0 otherwise.
+ */
+static int wp11_Object_DropEnds(WP11_Object* object, int keep)
+{
+    if (wp11_Object_ListFlags(object) & WP11_FLAG_PRIVATE)
+        return 1;
+#ifndef WOLFPKCS11_NO_STORE
+    if (keep == WP11_KEEP_ALL || (keep == WP11_KEEP_PUB && object->pubKeyRec))
+        return 0;
+#else
+    (void)keep;
+#endif
+    return wp11_Object_LogoutEnds(object);
+}
+
+#if !defined(WOLFPKCS11_NSS) && !defined(WOLFPKCS11_NO_STORE)
+/**
+ * Scrub the decoded key of a private token object. Caller holds the token
+ * lock for writing.
+ *
+ * @param  object  [in]  Object.
+ */
+static void wp11_Object_ScrubPrivate(WP11_Object* object)
+{
+    if (object->onToken &&
+            (wp11_Object_ListFlags(object) & WP11_FLAG_PRIVATE) &&
+            wp11_Object_IsEncrypted(object) && !object->encoded)
+        wp11_Object_Scrub(object);
+}
+#endif
+
 /**
  * Hand over an object that C_DestroyObject has unlinked and clear the
  * operations that use it. It is freed once no object call that began before
- * the unlink and no operation can use it.
+ * the unlink and no operation can use it. Outside NSS builds a private token
+ * key is scrubbed when a logout ran since the unlink.
  *
  * @param  slot    [in]  Slot object.
  * @param  object  [in]  Unlinked object.
@@ -11674,6 +11746,10 @@ void WP11_Slot_DiscardObject(WP11_Slot* slot, WP11_Object* object)
     all = (object->logoutCnt != slot->logoutCnt) &&
           wp11_Object_LogoutEnds(object);
     wp11_Slot_ClearObjectOps(slot, object, all);
+#if !defined(WOLFPKCS11_NSS) && !defined(WOLFPKCS11_NO_STORE)
+    if (all)
+        wp11_Object_ScrubPrivate(object);
+#endif
 #ifdef WP11_STORE_BATCH
     if (object->onToken)
         wp11_Slot_EndReplacedHandle(slot, object->handle, all);
@@ -12581,6 +12657,9 @@ static int wp11_Slot_SetUserPin(WP11_Slot* slot, const word32* since,
             wp11_Slot_RetirePrivateSessionObjects(slot);
         #endif
         }
+        /* An empty PIN leaves the keys usable without a login. */
+        else if (ret == 0 && token->loginState == WP11_APP_STATE_RW_PUBLIC)
+            wp11_Token_DecodeObjects(token, 0);
         if (ret != 0) {
             wp11_Token_ReKeySwap(reKey, reKeyCnt);
             wp11_Token_RestoreUserPinState(token, &d->prev);
@@ -12745,17 +12824,18 @@ static void wp11_Slot_RetirePrivateSessionObjects(WP11_Slot* slot)
 
 #ifdef WP11_STORE_BATCH
 /**
- * End the objects a reload replaced as a user logout ends token objects.
- * Caller holds the slot and token locks for writing.
+ * End the objects a reload replaced whose operations a logout or reload
+ * ends. Caller holds the slot and token locks for writing.
  *
  * @param  slot  [in]  Slot object.
+ * @param  keep  [in]  Keys that stay loaded: WP11_KEEP_*.
  */
-static void wp11_Slot_EndReplaced(WP11_Slot* slot)
+static void wp11_Slot_EndReplaced(WP11_Slot* slot, int keep)
 {
     WP11_Object* object;
 
     for (object = slot->discarded; object != NULL; object = object->next) {
-        if (object->replaced && wp11_Object_LogoutEnds(object)) {
+        if (object->replaced && wp11_Object_DropEnds(object, keep)) {
             object->replaced = 0;
             wp11_Slot_ClearObjectOps(slot, object, 1);
             if (wp11_Object_IsEncrypted(object) && !object->encoded)
@@ -12792,15 +12872,16 @@ static void wp11_Slot_EndReplacedHandle(WP11_Slot* slot,
  * Caller holds the slot and token locks for writing.
  *
  * @param  slot  [in]  Slot object.
+ * @param  keep  [in]  Keys that stay loaded: WP11_KEEP_*.
  */
-static void wp11_Slot_EndDiscarded(WP11_Slot* slot)
+static void wp11_Slot_EndDiscarded(WP11_Slot* slot, int keep)
 {
     WP11_Object* object;
 
     /* Destroyed keys stay allocated while an operation uses them. Copies a
      * reload replaced end as the current objects do. */
     for (object = slot->discarded; object != NULL; object = object->next) {
-        if (wp11_Object_LogoutEnds(object) && !object->replaced)
+        if (wp11_Object_DropEnds(object, keep) && !object->replaced)
             wp11_Slot_ClearObjectOps(slot, object, 1);
     }
 }
@@ -12834,9 +12915,9 @@ static void wp11_Slot_DropKeys(WP11_Slot* slot)
             wp11_Slot_ClearObjectOps(slot, object, 1);
     }
 #ifdef WP11_STORE_BATCH
-    wp11_Slot_EndReplaced(slot);
+    wp11_Slot_EndReplaced(slot, WP11_KEEP_NONE);
 #endif
-    wp11_Slot_EndDiscarded(slot);
+    wp11_Slot_EndDiscarded(slot, WP11_KEEP_NONE);
 }
 #endif
 
@@ -12848,24 +12929,59 @@ static void wp11_Slot_DropKeys(WP11_Slot* slot)
 static void wp11_Slot_LogoutLocked(WP11_Slot* slot)
 {
     int dropped = 0;
+    int keep = WP11_KEEP_NONE;
 #ifndef WOLFPKCS11_NO_STORE
+    WP11_Object* object;
     int state;
     int user;
+    int keyPublic;
 
     state = slot->token.loginState;
     user = state == WP11_APP_STATE_RO_USER || state == WP11_APP_STATE_RW_USER;
     if (state == WP11_APP_STATE_RW_SO)
         wc_ForceZero(slot->token.soKek, sizeof(slot->token.soKek));
-    if (user || (state == WP11_APP_STATE_RW_SO &&
-            !wp11_Token_KeyPublic(&slot->token))) {
+    keyPublic = wp11_Token_KeyPublic(&slot->token);
+    /* The user keeps the keys only of a user PIN that is set and empty. */
+    if (user && (slot->token.tokenFlags & WP11_TOKEN_FLAG_USER_PIN_SET) == 0)
+        keyPublic = 0;
+    if ((user || state == WP11_APP_STATE_RW_SO) && !keyPublic) {
         wp11_Slot_DropKeys(slot);
         dropped = 1;
         if (!user)
             slot->userLogoutCnt++;
     }
+    else if (user) {
+        keep = WP11_KEEP_ALL;
+        for (object = slot->token.object; object != NULL;
+                object = object->next) {
+            if (wp11_Object_DropEnds(object, keep))
+                wp11_Slot_ClearObjectOps(slot, object, 1);
+        #ifndef WOLFPKCS11_NSS
+            /* Public sessions cannot use private keys, so encode them. */
+            if ((wp11_Object_ListFlags(object) & WP11_FLAG_PRIVATE) &&
+                    wp11_Object_IsEncrypted(object) && !object->encoded &&
+                    !object->undecoded && wp11_Object_Encode(object, 1) != 0) {
+                wp11_Object_Scrub(object);
+            }
+        #endif
+        }
+    #ifdef WP11_STORE_BATCH
+        wp11_Slot_EndReplaced(slot, keep);
+    #endif
+    }
+    else if (state == WP11_APP_STATE_RW_SO) {
+        keep = WP11_KEEP_ALL;
+    }
 #endif
     if (!dropped)
-        wp11_Slot_EndDiscarded(slot);
+        wp11_Slot_EndDiscarded(slot, keep);
+#if !defined(WOLFPKCS11_NSS) && !defined(WOLFPKCS11_NO_STORE)
+    /* A call still using a destroyed private token key must not read it. */
+    for (object = slot->discarded; user && object != NULL;
+            object = object->next) {
+        wp11_Object_ScrubPrivate(object);
+    }
+#endif
 #ifndef WOLFPKCS11_NSS
     wp11_Slot_RetirePrivateSessionObjects(slot);
 #endif
@@ -14752,6 +14868,7 @@ int WP11_Session_RemoveObjectByHandle(WP11_Session* session,
     }
 
     object->logoutCnt = session->slot->logoutCnt;
+    object->removed = 1;
     WP11_Lock_UnlockRW(&token->lock);
     (void)id; /* set but not used with WOLFPKCS11_NO_STORE */
     return ret;
@@ -15680,8 +15797,8 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
     int logout = 0;
     int dropKey;
     int endUser;
+    int keep = WP11_KEEP_NONE;
     int soReset;
-    byte emptyKey[AES_256_KEY_SIZE];
 
     WP11_Lock_LockRW(&slot->lock);
     WP11_Lock_LockRW(&token->lock);
@@ -15737,13 +15854,8 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
             logout = soReset;
         /* The key is unchanged, so decode the objects as a login does. A
          * login decodes again what fails here. */
-        for (object = token->object; user && !logout && object != NULL;
-                object = object->next) {
-            if ((wp11_Object_IsEncrypted(object) || object->undecoded) &&
-                    wp11_Object_Decode(object) != 0) {
-                object->undecoded = 1;
-            }
-        }
+        if (user && !logout)
+            wp11_Token_DecodeObjects(token, 1);
         for (object = token->object; !user && !logout &&
                 token->loginState == WP11_APP_STATE_RW_SO && object != NULL;
                 object = object->next) {
@@ -15763,10 +15875,14 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
                 wc_ForceZero(token->pubKey, sizeof(token->pubKey));
             /* A token reset elsewhere has its user copy under the zero key. */
             wp11_Token_PubKeyLoad(token);
+            if (token->loginState == WP11_APP_STATE_RW_SO && !logout &&
+                    wp11_Token_PubKeySet(token)) {
+                keep = WP11_KEEP_PUB;
+            }
             slot->logoutCnt++;
             slot->userLogoutCnt++;
-            wp11_Slot_EndReplaced(slot);
-            wp11_Slot_EndDiscarded(slot);
+            wp11_Slot_EndReplaced(slot, keep);
+            wp11_Slot_EndDiscarded(slot, keep);
         }
         endUser = dropKey || (logout && user);
         /* Operations using an object loaded before finish with it, unless
@@ -15778,18 +15894,19 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
             if (cur != NULL)
                 wp11_Object_KeepTlsKeyMat(cur, object);
         #endif
-            if (endUser && wp11_Object_LogoutEnds(object)) {
+            if (endUser && wp11_Object_DropEnds(object, keep)) {
                 wp11_Slot_ClearObjectOps(slot, object, 1);
                 if (wp11_Object_IsEncrypted(object) && !object->encoded)
                     wp11_Object_Scrub(object);
             }
-            /* Another process destroyed it. */
+            /* Another process destroyed it; an SO logged out here ends all. */
             if (cur == NULL) {
-                wp11_Slot_ClearObjectOps(slot, object, 0);
-                wp11_Slot_EndReplacedHandle(slot, object->handle, 0);
+                wp11_Slot_ClearObjectOps(slot, object, logout && !user);
+                wp11_Slot_EndReplacedHandle(slot, object->handle,
+                                            logout && !user);
             }
             object->replaced = cur != NULL &&
-                !(endUser && wp11_Object_LogoutEnds(object));
+                !(endUser && wp11_Object_DropEnds(object, keep));
             wp11_Slot_UnlinkObject(slot, object, &slot->discarded);
         }
     #ifndef WOLFPKCS11_NSS
@@ -15812,22 +15929,11 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
                 if (wp11_Object_IsEncrypted(object))
                     object->encoded = 1;
             }
-            XMEMCPY(emptyKey, token->key, sizeof(emptyKey));
+            /* Destroyed keys end, as do the user's copies under the old PIN. */
+            if (user)
+                wp11_Slot_EndReplaced(slot, WP11_KEEP_NONE);
+            wp11_Slot_EndDiscarded(slot, WP11_KEEP_NONE);
             wp11_Slot_LogoutLocked(slot);
-            /* An empty PIN leaves the token decoded as a load does. */
-            if (token->userPinEmpty == 1) {
-                XMEMCPY(token->key, emptyKey, sizeof(token->key));
-                wp11_Token_PubKeyLoad(token);
-                for (object = token->object; object != NULL;
-                        object = object->next) {
-                    if ((wp11_Object_IsEncrypted(object) ||
-                            object->undecoded) &&
-                            wp11_Object_Decode(object) != 0) {
-                        object->undecoded = 1;
-                    }
-                }
-            }
-            wc_ForceZero(emptyKey, sizeof(emptyKey));
         }
         wp11_Slot_FreeUnlinkedObjects(slot);
         if (soReset)
@@ -16070,6 +16176,13 @@ static int wp11_Object_KeyStateLocked(WP11_Object* object)
 #ifndef WOLFPKCS11_NO_STORE
     if (object->encoded || object->undecoded)
         return BAD_STATE_E;
+#ifndef WOLFPKCS11_NSS
+    /* A logout since its removal ended the use of a private token key. */
+    if (object->onToken && object->removed &&
+            (object->opFlag & WP11_FLAG_PRIVATE) &&
+            object->logoutCnt != object->slot->logoutCnt)
+        return BAD_STATE_E;
+#endif
 #else
     (void)object;
 #endif
