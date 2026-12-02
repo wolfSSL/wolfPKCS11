@@ -11666,6 +11666,8 @@ static CK_RV AesWrapIv(CK_MECHANISM_PTR pMechanism, byte** iv)
  *          CKR_MECHANISM_PARAM_INVALID when the mechanism parameter is not
  *          valid for the mechanism.
  *          CKR_BUFFER_TOO_SMALL when pWrappedKey is too small.
+ *          CKR_KEY_SIZE_RANGE when the key's encoding has a length the
+ *          mechanism cannot wrap.
  *          CKR_HOST_MEMORY when dynamic memory allocation fails.
  */
 static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
@@ -11905,6 +11907,12 @@ static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
                 rv = AesWrapIv(pMechanism, &iv);
                 if (rv != CKR_OK)
                     goto err_out;
+                if (pMechanism->mechanism == CKM_AES_KEY_WRAP &&
+                        (serialSize < 2 * KEYWRAP_BLOCK_SIZE ||
+                         (serialSize % KEYWRAP_BLOCK_SIZE) != 0)) {
+                    rv = CKR_KEY_SIZE_RANGE;
+                    goto err_out;
+                }
 
                 if (pMechanism->mechanism == CKM_AES_KEY_WRAP)
                     wrapSz = serialSize + KEYWRAP_BLOCK_SIZE;
