@@ -762,6 +762,10 @@ static void wp11_Slot_FreeUnlinkedObjects(WP11_Slot* slot);
 static void wp11_Slot_ClearObjectOps(WP11_Slot* slot, WP11_Object* object,
                                      int all);
 static int wp11_Object_KeyStateLocked(WP11_Object* object);
+#if !defined(NO_AES) && defined(HAVE_AES_KEYWRAP)
+static int wp11_Aes_SetKey(Aes* aes, WP11_Object* secret,
+                           const unsigned char* iv, int dir);
+#endif
 
 /**
  * Finalize a session - clean-up but don't clear out.
@@ -14228,27 +14232,13 @@ int WP11_Session_SetCtrParams(WP11_Session* session, CK_ULONG ulCounterBits,
 int WP11_Session_SetAesWrapParams(WP11_Session* session, byte* iv, word32 ivLen,
         WP11_Object* object, int enc)
 {
-    int ret = 0;
+    int ret;
     WP11_KeyWrapParams *wrap = &session->params.kw;
-    WP11_Data *key;
 
     WP11_Session_AbortOp(session);
     XMEMSET(wrap, 0, sizeof(*wrap));
-    ret = wc_AesInit(&wrap->aes, NULL, object->devId);
-    if (ret == 0) {
-        if (object->lock != NULL)
-            WP11_Lock_LockRO(object->lock);
-        key = object->data.symmKey;
-        ret = wp11_Object_KeyStateLocked(object);
-        if (ret == 0) {
-            ret = wc_AesSetKey(&wrap->aes, key->data, key->len, NULL,
-                    enc ? AES_ENCRYPTION : AES_DECRYPTION);
-        }
-        if (object->lock != NULL)
-            WP11_Lock_UnlockRO(object->lock);
-        if (ret != 0)
-            wp11_AesFree(&wrap->aes);
-    }
+    ret = wp11_Aes_SetKey(&wrap->aes, object, NULL,
+                          enc ? AES_ENCRYPTION : AES_DECRYPTION);
     if (ret == 0) {
         if (iv != NULL)
             XMEMCPY(wrap->iv, iv, ivLen);
@@ -15039,6 +15029,18 @@ void WP11_Session_GetObject(WP11_Session* session, WP11_Object** object)
 }
 
 /**
+ * Check whether a logout or destroy unlinked an object that no reload
+ * replaced. Call with the slot lock held.
+ *
+ * @param  object  [in]  Object object.
+ * @return  1 when the object was unlinked, 0 otherwise.
+ */
+static int wp11_Object_Unlinked(WP11_Object* object)
+{
+    return object->unlinked && !object->replaced;
+}
+
+/**
  * Set the current object on the session - key for operation.
  *
  * Writes session->curr under the slot lock; see WP11_Session_GetObject().
@@ -15055,7 +15057,7 @@ int WP11_Session_SetObject(WP11_Session* session, WP11_Object* object)
 
     WP11_Lock_LockRO(&session->slot->lock);
     if (object != NULL) {
-        ended = (object->unlinked && !object->replaced) ||
+        ended = wp11_Object_Unlinked(object) ||
             WP11_Object_KeyState(object) != 0;
     }
     session->curr = ended ? NULL : object;
@@ -24300,17 +24302,18 @@ int WP11_AesCcm_Decrypt(unsigned char* enc, word32 encSz, unsigned char* dec,
 }
 #endif /* HAVE_AESCCM */
 
-#ifdef HAVE_AESECB
 /**
- * Initialize an AES object with the key of an AES-ECB operation.
+ * Initialize an AES object with the key of an AES key object.
  *
  * @param  aes     [in]  AES object.
  * @param  secret  [in]  Secret key object.
+ * @param  iv      [in]  Initialization vector, or NULL for none.
  * @param  dir     [in]  AES_ENCRYPTION or AES_DECRYPTION.
  * @return  0 on success.
  *          Other value on failure, with the AES object freed and zeroized.
  */
-static int wp11_AesEcb_SetKey(Aes* aes, WP11_Object* secret, int dir)
+static int wp11_Aes_SetKey(Aes* aes, WP11_Object* secret,
+                           const unsigned char* iv, int dir)
 {
     int ret;
     WP11_Data* key;
@@ -24330,7 +24333,7 @@ static int wp11_AesEcb_SetKey(Aes* aes, WP11_Object* secret, int dir)
         key = secret->data.symmKey;
         ret = wp11_Object_KeyStateLocked(secret);
         if (ret == 0)
-            ret = wc_AesSetKey(aes, key->data, key->len, NULL, dir);
+            ret = wc_AesSetKey(aes, key->data, key->len, iv, dir);
         if (secret->lock != NULL)
             WP11_Lock_UnlockRO(secret->lock);
     }
@@ -24340,6 +24343,7 @@ static int wp11_AesEcb_SetKey(Aes* aes, WP11_Object* secret, int dir)
     return ret;
 }
 
+#ifdef HAVE_AESECB
 /**
  * Encrypt plain text with AES-ECB.
  * Output buffer must be large enough to hold all data.
@@ -24362,7 +24366,7 @@ int WP11_AesEcb_Encrypt(unsigned char* plain, word32 plainSz,
     int ret;
     Aes aes;
 
-    ret = wp11_AesEcb_SetKey(&aes, secret, AES_ENCRYPTION);
+    ret = wp11_Aes_SetKey(&aes, secret, NULL, AES_ENCRYPTION);
     if (ret == 0) {
         ret = wc_AesEcbEncrypt(&aes, enc, plain, plainSz);
         if (ret == 0)
@@ -24395,7 +24399,7 @@ int WP11_AesEcb_Decrypt(unsigned char* enc, word32 encSz, unsigned char* dec,
     int ret;
     Aes aes;
 
-    ret = wp11_AesEcb_SetKey(&aes, secret, AES_DECRYPTION);
+    ret = wp11_Aes_SetKey(&aes, secret, NULL, AES_DECRYPTION);
     if (ret == 0) {
         ret = wc_AesEcbDecrypt(&aes, dec, enc, encSz);
 
@@ -24460,8 +24464,8 @@ int WP11_AesEcb_Update(unsigned char* in, word32 inSz, unsigned char* out,
     unsigned char* bulk;
     unsigned char tail[AES_BLOCK_SIZE];
 
-    ret = wp11_AesEcb_SetKey(&aes, secret,
-                             enc ? AES_ENCRYPTION : AES_DECRYPTION);
+    ret = wp11_Aes_SetKey(&aes, secret, NULL,
+                          enc ? AES_ENCRYPTION : AES_DECRYPTION);
     if (ret != 0)
         return ret;
 
@@ -24647,11 +24651,10 @@ static const unsigned char wp11_kwp_aiv[4] = { 0xA6, 0x59, 0x59, 0xA6 };
  * Wraps plainSz (>= 1) bytes from plain into enc. On success *encSz is set to
  * the wrapped length, roundup8(plainSz) + 8 bytes.
  */
-int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
-        unsigned char* enc, word32* encSz, WP11_Session* session)
+static int wp11_AesKeyWrapPad_Wrap(Aes* aes, unsigned char* plain,
+        word32 plainSz, unsigned char* enc, word32* encSz)
 {
     int ret = 0;
-    WP11_KeyWrapParams *wrap = &session->params.kw;
     word32 padded = (plainSz + KEYWRAP_BLOCK_SIZE - 1) &
                     ~(word32)(KEYWRAP_BLOCK_SIZE - 1);
     word32 outLen = padded + KEYWRAP_BLOCK_SIZE;
@@ -24683,12 +24686,12 @@ int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
             unsigned char block[2 * KEYWRAP_BLOCK_SIZE];
             XMEMCPY(block, aiv, KEYWRAP_BLOCK_SIZE);
             XMEMCPY(block + KEYWRAP_BLOCK_SIZE, buf, KEYWRAP_BLOCK_SIZE);
-            ret = wp11_AesEncryptDirect(&wrap->aes, enc, block);
+            ret = wp11_AesEncryptDirect(aes, enc, block);
             wc_ForceZero(block, sizeof(block));
         }
         else {
             /* Multi-block: RFC 3394 wrap with the AIV as the initial value. */
-            ret = wc_AesKeyWrap_ex(&wrap->aes, buf, padded, enc, *encSz, aiv);
+            ret = wc_AesKeyWrap_ex(aes, buf, padded, enc, *encSz, aiv);
             if (ret >= 0)
                 ret = 0;
         }
@@ -24700,6 +24703,20 @@ int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
         wc_ForceZero(buf, padded);
         XFREE(buf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     }
+    return ret;
+}
+
+/**
+ * AES Key Wrap with Padding (RFC 5649) wrap with the session's AES-KW
+ * parameters. Ends the operation.
+ */
+int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
+        unsigned char* enc, word32* encSz, WP11_Session* session)
+{
+    int ret;
+    WP11_KeyWrapParams *wrap = &session->params.kw;
+
+    ret = wp11_AesKeyWrapPad_Wrap(&wrap->aes, plain, plainSz, enc, encSz);
     wp11_AesFree(&wrap->aes);
     session->init = 0;
     return ret;
@@ -24710,11 +24727,10 @@ int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
  * Recovers the original plaintext from enc into dec. On success *decSz is set to
  * the recovered plaintext length.
  */
-int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
-        unsigned char* dec, word32* decSz, WP11_Session* session)
+static int wp11_AesKeyWrapPad_Unwrap(Aes* aes, unsigned char* enc,
+        word32 encSz, unsigned char* dec, word32* decSz)
 {
     int ret = 0;
-    WP11_KeyWrapParams *wrap = &session->params.kw;
     unsigned char aiv[KEYWRAP_BLOCK_SIZE];
     unsigned char* padBuf = NULL;
     word32 paddedSz = encSz - KEYWRAP_BLOCK_SIZE;
@@ -24732,7 +24748,7 @@ int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
     if (encSz == 2 * KEYWRAP_BLOCK_SIZE) {
         /* Single semiblock: ECB-decrypt to AIV || padded plaintext. */
         unsigned char block[2 * KEYWRAP_BLOCK_SIZE];
-        ret = wp11_AesDecryptDirect(&wrap->aes, block, enc);
+        ret = wp11_AesDecryptDirect(aes, block, enc);
         if (ret == 0) {
             XMEMCPY(aiv, block, KEYWRAP_BLOCK_SIZE);
             XMEMCPY(padBuf, block + KEYWRAP_BLOCK_SIZE, KEYWRAP_BLOCK_SIZE);
@@ -24741,7 +24757,7 @@ int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
     }
     else {
         /* Multi-block: RFC 3394 unwrap recovering the AIV. */
-        ret = wp11_AesKeyUnwrapRaw(&wrap->aes, enc, encSz, padBuf, aiv);
+        ret = wp11_AesKeyUnwrapRaw(aes, enc, encSz, padBuf, aiv);
     }
 
     if (ret == 0) {
@@ -24775,6 +24791,20 @@ int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
 
     wc_ForceZero(padBuf, paddedSz);
     XFREE(padBuf, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    return ret;
+}
+
+/**
+ * AES Key Wrap with Padding (RFC 5649) unwrap with the session's AES-KW
+ * parameters. Ends the operation unless the output buffer is too small.
+ */
+int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
+        unsigned char* dec, word32* decSz, WP11_Session* session)
+{
+    int ret;
+    WP11_KeyWrapParams *wrap = &session->params.kw;
+
+    ret = wp11_AesKeyWrapPad_Unwrap(&wrap->aes, enc, encSz, dec, decSz);
     if (ret != BUFFER_E) {
         wp11_AesFree(&wrap->aes);
         session->init = 0;
@@ -24782,6 +24812,248 @@ int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
     return ret;
 }
 #endif /* HAVE_AES_KEYWRAP */
+
+/**
+ * Initialize an AES object with the key of an AES key object that a logout or
+ * destroy has not unlinked.
+ *
+ * @param  aes     [in]  AES object.
+ * @param  secret  [in]  Secret key object.
+ * @param  iv      [in]  Initialization vector, or NULL for none.
+ * @param  dir     [in]  AES_ENCRYPTION or AES_DECRYPTION.
+ * @return  WP11_OBJECT_ALREADY_REMOVED when a logout or destroy unlinked the
+ *          object.
+ *          BAD_STATE_E when the key value is not available.
+ *          0 on success.
+ *          Other value on failure, with the AES object freed and zeroized.
+ */
+static int wp11_Aes_SetLinkedKey(Aes* aes, WP11_Object* secret,
+                                 const unsigned char* iv, int dir)
+{
+    int ret;
+
+    WP11_Lock_LockRO(&secret->slot->lock);
+    if (wp11_Object_Unlinked(secret))
+        ret = WP11_OBJECT_ALREADY_REMOVED;
+    else
+        ret = wp11_Aes_SetKey(aes, secret, iv, dir);
+    WP11_Lock_UnlockRO(&secret->slot->lock);
+
+    return ret;
+}
+
+/**
+ * Wrap a key value with an AES key, using no session state.
+ *
+ * @param  mech    [in]      CKM_AES_KEY_WRAP, CKM_AES_KEY_WRAP_PAD,
+ *                           CKM_AES_CBC_PAD or CKM_AES_ECB, as built.
+ * @param  iv      [in]      IV of the mechanism, or NULL for none.
+ * @param  secret  [in]      AES key object to wrap with.
+ * @param  in      [in]      Key value to wrap.
+ * @param  inSz    [in]      Length of key value in bytes.
+ * @param  out     [in]      Buffer to hold wrapped key.
+ * @param  outSz   [in,out]  On in, length of buffer in bytes.
+ *                           On out, length of wrapped key in bytes.
+ * @return  BAD_FUNC_ARG when the mechanism is not supported, a length is not
+ *          valid for it, or the buffer is too small for CKM_AES_KEY_WRAP.
+ *          BUFFER_E when the buffer is too small for the other mechanisms.
+ *          MEMORY_E when dynamic memory allocation fails.
+ *          WP11_OBJECT_ALREADY_REMOVED when a logout or destroy unlinked the
+ *          key object.
+ *          BAD_STATE_E when the key value is not available.
+ *          Other -ve value on failure.
+ *          0 on success.
+ */
+int WP11_Aes_WrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
+                     WP11_Object* secret, unsigned char* in, word32 inSz,
+                     unsigned char* out, word32* outSz)
+{
+    int ret;
+#ifdef WOLFSSL_SMALL_STACK
+    Aes* aes;
+#else
+    Aes aes[1];
+#endif
+#ifdef HAVE_AES_CBC
+    unsigned char block[AES_BLOCK_SIZE];
+    word32 fullSz = inSz & ~(word32)(AES_BLOCK_SIZE - 1);
+    word32 tailSz = inSz - fullSz;
+#endif
+
+#ifdef WOLFSSL_SMALL_STACK
+    aes = (Aes*)XMALLOC(sizeof(Aes), NULL, DYNAMIC_TYPE_AES);
+    if (aes == NULL)
+        return MEMORY_E;
+#endif
+
+    ret = wp11_Aes_SetLinkedKey(aes, secret,
+                                mech == CKM_AES_CBC_PAD ? iv : NULL,
+                                AES_ENCRYPTION);
+    if (ret == 0) {
+        switch (mech) {
+    #ifdef HAVE_AES_KEYWRAP
+            case CKM_AES_KEY_WRAP:
+                ret = wc_AesKeyWrap_ex(aes, in, inSz, out, *outSz, iv);
+                if (ret >= 0) {
+                    *outSz = (word32)ret;
+                    ret = 0;
+                }
+                break;
+            case CKM_AES_KEY_WRAP_PAD:
+                ret = wp11_AesKeyWrapPad_Wrap(aes, in, inSz, out, outSz);
+                break;
+    #endif
+    #ifdef HAVE_AES_CBC
+            case CKM_AES_CBC_PAD:
+                if (*outSz < fullSz + AES_BLOCK_SIZE)
+                    ret = BUFFER_E;
+                if (ret == 0 && fullSz > 0)
+                    ret = wc_AesCbcEncrypt(aes, out, in, fullSz);
+                if (ret == 0) {
+                    XMEMCPY(block, in + fullSz, tailSz);
+                    XMEMSET(block + tailSz, (int)(AES_BLOCK_SIZE - tailSz),
+                            AES_BLOCK_SIZE - tailSz);
+                    ret = wc_AesCbcEncrypt(aes, out + fullSz, block,
+                                           AES_BLOCK_SIZE);
+                    wc_ForceZero(block, sizeof(block));
+                }
+                if (ret == 0)
+                    *outSz = fullSz + AES_BLOCK_SIZE;
+                break;
+    #endif
+    #ifdef HAVE_AESECB
+            case CKM_AES_ECB:
+                if (inSz == 0 || (inSz % AES_BLOCK_SIZE) != 0)
+                    ret = BAD_FUNC_ARG;
+                else if (*outSz < inSz)
+                    ret = BUFFER_E;
+                if (ret == 0)
+                    ret = wc_AesEcbEncrypt(aes, out, in, inSz);
+                if (ret == 0)
+                    *outSz = inSz;
+                break;
+    #endif
+            default:
+                (void)in;
+                (void)inSz;
+                (void)out;
+                (void)outSz;
+                ret = BAD_FUNC_ARG;
+                break;
+        }
+        wp11_AesFree(aes);
+    }
+
+#ifdef WOLFSSL_SMALL_STACK
+    XFREE(aes, NULL, DYNAMIC_TYPE_AES);
+#endif
+    return ret;
+}
+
+/**
+ * Unwrap a key value with an AES key, using no session state.
+ *
+ * @param  mech    [in]      CKM_AES_KEY_WRAP, CKM_AES_KEY_WRAP_PAD,
+ *                           CKM_AES_CBC_PAD or CKM_AES_ECB, as built.
+ * @param  iv      [in]      IV of the mechanism, or NULL for none.
+ * @param  secret  [in]      AES key object to unwrap with.
+ * @param  in      [in]      Wrapped key.
+ * @param  inSz    [in]      Length of wrapped key in bytes.
+ * @param  out     [in]      Buffer to hold key value.
+ * @param  outSz   [in,out]  On in, length of buffer in bytes.
+ *                           On out, length of key value in bytes.
+ * @return  BAD_FUNC_ARG when the mechanism is not supported, the wrapped key
+ *          length is not valid for it, or the buffer is too small for
+ *          CKM_AES_KEY_WRAP.
+ *          BUFFER_E when the buffer is too small for the other mechanisms, or
+ *          the wrapped key length is not valid for CKM_AES_KEY_WRAP_PAD.
+ *          BAD_KEYWRAP_IV_E when the wrapped key fails the integrity check.
+ *          BAD_PADDING_E when the CBC-PAD padding is not valid.
+ *          MEMORY_E when dynamic memory allocation fails.
+ *          WP11_OBJECT_ALREADY_REMOVED when a logout or destroy unlinked the
+ *          key object.
+ *          BAD_STATE_E when the key value is not available.
+ *          Other -ve value when the AES operation fails.
+ *          0 on success.
+ */
+int WP11_Aes_UnwrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
+                       WP11_Object* secret, unsigned char* in, word32 inSz,
+                       unsigned char* out, word32* outSz)
+{
+    int ret;
+#ifdef WOLFSSL_SMALL_STACK
+    Aes* aes;
+#else
+    Aes aes[1];
+#endif
+
+#ifdef WOLFSSL_SMALL_STACK
+    aes = (Aes*)XMALLOC(sizeof(Aes), NULL, DYNAMIC_TYPE_AES);
+    if (aes == NULL)
+        return MEMORY_E;
+#endif
+
+    ret = wp11_Aes_SetLinkedKey(aes, secret,
+                                mech == CKM_AES_CBC_PAD ? iv : NULL,
+                                AES_DECRYPTION);
+    if (ret == 0) {
+        switch (mech) {
+    #ifdef HAVE_AES_KEYWRAP
+            case CKM_AES_KEY_WRAP:
+                ret = wc_AesKeyUnWrap_ex(aes, in, inSz, out, *outSz, iv);
+                if (ret >= 0) {
+                    *outSz = (word32)ret;
+                    ret = 0;
+                }
+                break;
+            case CKM_AES_KEY_WRAP_PAD:
+                ret = wp11_AesKeyWrapPad_Unwrap(aes, in, inSz, out, outSz);
+                break;
+    #endif
+    #ifdef HAVE_AES_CBC
+            case CKM_AES_CBC_PAD:
+                if (inSz == 0 || (inSz % AES_BLOCK_SIZE) != 0)
+                    ret = BAD_FUNC_ARG;
+                else if (*outSz < inSz)
+                    ret = BUFFER_E;
+                if (ret == 0)
+                    ret = wc_AesCbcDecrypt(aes, out, in, inSz);
+                if (ret == 0 && wp11_AesCbcPad_Bad(out + inSz - AES_BLOCK_SIZE))
+                    ret = BAD_PADDING_E;
+                if (ret == 0)
+                    *outSz = inSz - out[inSz - 1];
+                else if (ret != BUFFER_E && ret != BAD_FUNC_ARG)
+                    wc_ForceZero(out, inSz);
+                break;
+    #endif
+    #ifdef HAVE_AESECB
+            case CKM_AES_ECB:
+                if (inSz == 0 || (inSz % AES_BLOCK_SIZE) != 0)
+                    ret = BAD_FUNC_ARG;
+                else if (*outSz < inSz)
+                    ret = BUFFER_E;
+                if (ret == 0)
+                    ret = wc_AesEcbDecrypt(aes, out, in, inSz);
+                if (ret == 0)
+                    *outSz = inSz;
+                break;
+    #endif
+            default:
+                (void)in;
+                (void)inSz;
+                (void)out;
+                (void)outSz;
+                ret = BAD_FUNC_ARG;
+                break;
+        }
+        wp11_AesFree(aes);
+    }
+
+#ifdef WOLFSSL_SMALL_STACK
+    XFREE(aes, NULL, DYNAMIC_TYPE_AES);
+#endif
+    return ret;
+}
 
 #ifdef HAVE_AESCTS
 /**

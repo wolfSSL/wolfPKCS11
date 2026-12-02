@@ -1007,6 +1007,13 @@ WP11_LOCAL int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
 WP11_LOCAL int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
         unsigned char* dec, word32* decSz, WP11_Session* session);
 
+WP11_LOCAL int WP11_Aes_WrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
+        WP11_Object* secret, unsigned char* in, word32 inSz,
+        unsigned char* out, word32* outSz);
+WP11_LOCAL int WP11_Aes_UnwrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
+        WP11_Object* secret, unsigned char* in, word32 inSz,
+        unsigned char* out, word32* outSz);
+
 WP11_LOCAL int WP11_AesCts_Encrypt(unsigned char* plain, word32 plainSz,
                         unsigned char* enc, word32* encSz,
                         WP11_Session* session);
