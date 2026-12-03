@@ -915,6 +915,28 @@ static void test_key_wrap_decrypt_len_range(CK_SESSION_HANDLE session)
                  CKR_OPERATION_NOT_INITIALIZED);
     }
 }
+
+/* An 8-byte IV other than the RFC 3394 default with CKM_AES_KEY_WRAP_PAD gives
+ * CKR_MECHANISM_PARAM_INVALID from C_EncryptInit and C_DecryptInit. */
+static void test_key_wrap_pad_iv(CK_SESSION_HANDLE session)
+{
+    CK_RV rv;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    byte iv[8];
+    CK_MECHANISM mech = { CKM_AES_KEY_WRAP_PAD, iv, sizeof(iv) };
+
+    XMEMSET(iv, 0x5A, sizeof(iv));
+    rv = create_aes_key(session, aes_128_key, sizeof(aes_128_key), &key);
+    CHECK_RV(rv, "key wrap pad IV: create AES key", CKR_OK);
+    if (rv != CKR_OK)
+        return;
+    rv = funcList->C_EncryptInit(session, &mech, key);
+    CHECK_RV(rv, "key wrap pad IV: C_EncryptInit",
+             CKR_MECHANISM_PARAM_INVALID);
+    rv = funcList->C_DecryptInit(session, &mech, key);
+    CHECK_RV(rv, "key wrap pad IV: C_DecryptInit",
+             CKR_MECHANISM_PARAM_INVALID);
+}
 #endif
 
 #if !defined(NO_AES) && defined(HAVE_AESGCM)
@@ -1613,6 +1635,7 @@ static int run_test(void)
 #endif
 #if !defined(NO_AES) && defined(HAVE_AES_KEYWRAP)
         run_in_session(slot, test_key_wrap_decrypt_len_range);
+        run_in_session(slot, test_key_wrap_pad_iv);
 #endif
 #if !defined(NO_AES) && defined(HAVE_AESGCM)
         run_in_session(slot, test_gcm_decrypt_final_large_len);
