@@ -6300,6 +6300,21 @@ static CK_RV test_generate_key_pair(void* args)
         CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD,
                                           "Generate Key no private key object");
     }
+    /* A count too large to walk is refused before a template is read. */
+    if (ret == CKR_OK) {
+        ret = funcList->C_GenerateKeyPair(session, &mech, pubKeyTmpl,
+                                          (CK_ULONG)INT_MAX + 1, privKeyTmpl,
+                                          privTmplCnt, &pub, &priv);
+        CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD,
+                       "Generate Key Pair oversized public attribute count");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GenerateKeyPair(session, &mech, pubKeyTmpl,
+                                          pubTmplCnt, privKeyTmpl,
+                                          (CK_ULONG)INT_MAX + 1, &pub, &priv);
+        CHECK_CKR_FAIL(ret, CKR_ARGUMENTS_BAD,
+                       "Generate Key Pair oversized private attribute count");
+    }
     if (ret == CKR_OK) {
         mech.mechanism = CKM_RSA_PKCS;
         ret = funcList->C_GenerateKeyPair(session, &mech, pubKeyTmpl,

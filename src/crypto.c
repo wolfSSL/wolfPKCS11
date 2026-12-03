@@ -10763,8 +10763,8 @@ static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
 {
     int i;
 
-    /* Bound the count to int as elsewhere so a caller-supplied length cannot
-     * drive an over-read past the template array. */
+    /* The caller bounds the count to INT_MAX, so the int index walks the
+     * whole template. */
     for (i = 0; i < (int)ulCount; i++) {
         CK_ATTRIBUTE* attr = &pTemplate[i];
 
@@ -11067,7 +11067,9 @@ static CK_RV MlKeyPairGenCheck(CK_ATTRIBUTE_PTR pPublicKeyTemplate,
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
  *          CKR_ARGUMENTS_BAD when pMechanism, pPublicKeyTemplate,
- *          pPrivateKeyTemplate, phPublicKey or phPrivateKey is NULL.
+ *          pPrivateKeyTemplate, phPublicKey or phPrivateKey is NULL, or
+ *          ulPublicKeyAttributeCount or ulPrivateKeyAttributeCount is more
+ *          than INT_MAX.
  *          CKR_MECHANISM_PARAM_INVALID when mechanism's parameters are not
  *          valid for the operation.
  *          CKR_ATTRIBUTE_VALUE_INVALID when attribute value is not valid for
@@ -11118,9 +11120,12 @@ static CK_RV wp11_C_GenerateKeyPair(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GenerateKeyPair", rv);
         return rv;
     }
+    /* The templates are walked with an int index. */
     if (pMechanism == NULL || pPublicKeyTemplate == NULL ||
                            pPrivateKeyTemplate == NULL || phPublicKey == NULL ||
-                           phPrivateKey == NULL) {
+                           phPrivateKey == NULL ||
+                           ulPublicKeyAttributeCount > (CK_ULONG)INT_MAX ||
+                           ulPrivateKeyAttributeCount > (CK_ULONG)INT_MAX) {
         rv = CKR_ARGUMENTS_BAD;
         WOLFPKCS11_LEAVE("C_GenerateKeyPair", rv);
         return rv;
