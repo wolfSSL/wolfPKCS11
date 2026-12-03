@@ -5931,10 +5931,10 @@ static CK_RV wp11_C_Decrypt(CK_SESSION_HANDLE hSession,
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_KEYWRAP_DEC))
                 return CKR_OPERATION_NOT_INITIALIZED;
 
-            /* AES Key Wrap ciphertext is at least two semiblocks: one data
-             * semiblock plus the 8-byte integrity check value. */
+            /* AES Key Wrap ciphertext is at least three semiblocks: two data
+             * semiblocks plus the 8-byte integrity check value. */
             if (!CK_ULONG_FITS_WORD32(ulEncryptedDataLen) ||
-                ulEncryptedDataLen < 2 * KEYWRAP_BLOCK_SIZE ||
+                ulEncryptedDataLen < 3 * KEYWRAP_BLOCK_SIZE ||
                 (ulEncryptedDataLen % KEYWRAP_BLOCK_SIZE) != 0) {
                 WP11_Session_AbortOp(session);
                 return CKR_ENCRYPTED_DATA_LEN_RANGE;
