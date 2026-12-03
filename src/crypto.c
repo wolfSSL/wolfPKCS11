@@ -86,6 +86,11 @@
 #define CK_ULONG_CAP_WORD32(v) \
     (CK_ULONG_FITS_WORD32(v) ? (word32)(v) : \
                                (word32)(0xFFFFFFFF - CK_ULONG_MAX_OVERHEAD))
+/* RFC 5649 wrapped length: the input rounded up to a multiple of 8, plus the
+ * 8-byte AIV. Aligned inputs are not over-padded. */
+#define KWP_WRAP_SZ(n) \
+    ((((n) + KEYWRAP_BLOCK_SIZE - 1) & ~(word32)(KEYWRAP_BLOCK_SIZE - 1)) + \
+     KEYWRAP_BLOCK_SIZE)
 
 #define CHECK_KEYTYPE(kt) \
    (kt == CKK_RSA || kt == CKK_EC || kt == CKK_DH || \
@@ -3879,9 +3884,47 @@ static CK_RV CancelOperation(WP11_Session* session, int opCategory,
 }
 #endif
 
+#if !defined(NO_AES) && defined(HAVE_AES_KEYWRAP)
+/* RFC 3394 default IV, which some callers pass for CKM_AES_KEY_WRAP_PAD. */
+static const byte kwDefaultIv[KEYWRAP_BLOCK_SIZE] = {
+    0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6, 0xA6
+};
+
+/**
+ * Get the IV of an AES key wrap mechanism.
+ * CKM_AES_KEY_WRAP takes an 8-byte IV. CKM_AES_KEY_WRAP_PAD takes a 4-byte AIV
+ * prefix, or the 8-byte RFC 3394 default IV, which means the default AIV.
+ *
+ * @param  pMechanism  [in]   CKM_AES_KEY_WRAP or CKM_AES_KEY_WRAP_PAD with
+ *                            parameters.
+ * @param  iv          [out]  IV, or NULL for the default.
+ * @param  ivLen       [out]  Length of IV in bytes, 0 for the default.
+ * @return  CKR_MECHANISM_PARAM_INVALID when the parameters are not valid.
+ *          CKR_OK on success.
+ */
+static CK_RV KeyWrapIv(CK_MECHANISM_PTR pMechanism, byte** iv, word32* ivLen)
+{
+    CK_ULONG len = pMechanism->ulParameterLen;
+
+    *iv = NULL;
+    *ivLen = 0;
+    if (pMechanism->pParameter == NULL)
+        return (len == 0) ? CKR_OK : CKR_MECHANISM_PARAM_INVALID;
+    if (pMechanism->mechanism == CKM_AES_KEY_WRAP_PAD &&
+            len == KEYWRAP_BLOCK_SIZE &&
+            XMEMCMP(pMechanism->pParameter, kwDefaultIv, len) == 0)
+        return CKR_OK;
+    if (len != ((pMechanism->mechanism == CKM_AES_KEY_WRAP_PAD) ?
+            WP11_KWP_AIV_SZ : KEYWRAP_BLOCK_SIZE))
+        return CKR_MECHANISM_PARAM_INVALID;
+    *iv = (byte*)pMechanism->pParameter;
+    *ivLen = (word32)len;
+    return CKR_OK;
+}
+#endif
+
 static CK_RV EncryptInit(CK_SESSION_HANDLE hSession,
-                    CK_MECHANISM_PTR pMechanism, CK_OBJECT_HANDLE hKey,
-                    byte skipOpCheck)
+                    CK_MECHANISM_PTR pMechanism, CK_OBJECT_HANDLE hKey)
 {
     CK_RV rv;
     int ret;
@@ -3924,11 +3967,9 @@ static CK_RV EncryptInit(CK_SESSION_HANDLE hSession,
         return rv;
     }
 
-    if (!skipOpCheck) {
-        ret = CheckOpSupported(obj, CKA_ENCRYPT);
-        if (ret != CKR_OK)
-            return ret;
-    }
+    ret = CheckOpSupported(obj, CKA_ENCRYPT);
+    if (ret != CKR_OK)
+        return ret;
 
     if (WP11_Session_IsOpCategoryActive(session, WP11_OP_ENCRYPT)) {
         rv = CKR_OPERATION_ACTIVE;
@@ -4053,15 +4094,9 @@ static CK_RV EncryptInit(CK_SESSION_HANDLE hSession,
 
             if (type != CKK_AES)
                 return CKR_KEY_TYPE_INCONSISTENT;
-            if (pMechanism->pParameter != NULL) {
-                if (pMechanism->ulParameterLen != 8)
-                    return CKR_MECHANISM_PARAM_INVALID;
-                iv = (byte*)pMechanism->pParameter;
-                ivLen = 8;
-            }
-            else if (pMechanism->ulParameterLen != 0) {
-                return CKR_MECHANISM_PARAM_INVALID;
-            }
+            rv = KeyWrapIv(pMechanism, &iv, &ivLen);
+            if (rv != CKR_OK)
+                return rv;
 
             ret = WP11_Session_SetAesWrapParams(session, iv, ivLen, obj, 1);
             if (ret == BAD_STATE_E)
@@ -4207,7 +4242,7 @@ CK_RV C_EncryptInit(CK_SESSION_HANDLE hSession,
     CK_RV rv;
     WP11_ObjectCalls* calls = WP11_Slot_ObjectCallEnter(hSession);
 
-    rv = EncryptInit(hSession, pMechanism, hKey, 0);
+    rv = EncryptInit(hSession, pMechanism, hKey);
     WP11_Slot_ObjectCallLeave(calls);
     return rv;
 }
@@ -4631,9 +4666,7 @@ static CK_RV wp11_C_Encrypt(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData,
                 break;
             *pulEncryptedDataLen = encDataLen;
             break;
-        case CKM_AES_KEY_WRAP_PAD: {
-            word32 padded;
-
+        case CKM_AES_KEY_WRAP_PAD:
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_KEYWRAP_ENC))
                 return CKR_OPERATION_NOT_INITIALIZED;
             if (!CK_ULONG_FITS_WORD32(ulDataLen) || ulDataLen == 0) {
@@ -4641,11 +4674,7 @@ static CK_RV wp11_C_Encrypt(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData,
                 return CKR_DATA_LEN_RANGE;
             }
 
-            /* RFC 5649: round the input up to a multiple of 8 then add the
-             * 8-byte AIV. Aligned inputs are not over-padded. */
-            padded = ((word32)ulDataLen + KEYWRAP_BLOCK_SIZE - 1) &
-                     ~(word32)(KEYWRAP_BLOCK_SIZE - 1);
-            encDataLen = padded + KEYWRAP_BLOCK_SIZE;
+            encDataLen = KWP_WRAP_SZ((word32)ulDataLen);
             if (pEncryptedData == NULL) {
                 *pulEncryptedDataLen = encDataLen;
                 return CKR_OK;
@@ -4661,7 +4690,6 @@ static CK_RV wp11_C_Encrypt(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData,
                 break;
             *pulEncryptedDataLen = encDataLen;
             break;
-        }
     #endif
 #endif
         default:
@@ -5192,8 +5220,7 @@ CK_RV C_EncryptFinal(CK_SESSION_HANDLE hSession,
 }
 
 static CK_RV DecryptInit(CK_SESSION_HANDLE hSession,
-                    CK_MECHANISM_PTR pMechanism, CK_OBJECT_HANDLE hKey,
-                    byte skipOpCheck)
+                    CK_MECHANISM_PTR pMechanism, CK_OBJECT_HANDLE hKey)
 {
     int ret;
     WP11_Session* session;
@@ -5228,11 +5255,9 @@ static CK_RV DecryptInit(CK_SESSION_HANDLE hSession,
     if (ret != 0)
         return CKR_KEY_HANDLE_INVALID;
 
-    if (!skipOpCheck) {
-        ret = CheckOpSupported(obj, CKA_DECRYPT);
-        if (ret != CKR_OK)
-            return ret;
-    }
+    ret = CheckOpSupported(obj, CKA_DECRYPT);
+    if (ret != CKR_OK)
+        return ret;
 
     if (WP11_Session_IsOpCategoryActive(session, WP11_OP_DECRYPT)) {
         rv = CKR_OPERATION_ACTIVE;
@@ -5440,15 +5465,9 @@ static CK_RV DecryptInit(CK_SESSION_HANDLE hSession,
 
             if (type != CKK_AES)
                 return CKR_KEY_TYPE_INCONSISTENT;
-            if (pMechanism->pParameter != NULL) {
-                if (pMechanism->ulParameterLen != 8)
-                    return CKR_MECHANISM_PARAM_INVALID;
-                iv = (byte*)pMechanism->pParameter;
-                ivLen = 8;
-            }
-            else if (pMechanism->ulParameterLen != 0) {
-                return CKR_MECHANISM_PARAM_INVALID;
-            }
+            rv = KeyWrapIv(pMechanism, &iv, &ivLen);
+            if (rv != CKR_OK)
+                return rv;
 
             ret = WP11_Session_SetAesWrapParams(session, iv, ivLen, obj, 0);
             if (ret == BAD_STATE_E)
@@ -5503,7 +5522,7 @@ CK_RV C_DecryptInit(CK_SESSION_HANDLE hSession,
     CK_RV rv;
     WP11_ObjectCalls* calls = WP11_Slot_ObjectCallEnter(hSession);
 
-    rv = DecryptInit(hSession, pMechanism, hKey, 0);
+    rv = DecryptInit(hSession, pMechanism, hKey);
     WP11_Slot_ObjectCallLeave(calls);
     return rv;
 }
@@ -5912,10 +5931,10 @@ static CK_RV wp11_C_Decrypt(CK_SESSION_HANDLE hSession,
             if (!WP11_Session_IsOpInitialized(session, WP11_INIT_AES_KEYWRAP_DEC))
                 return CKR_OPERATION_NOT_INITIALIZED;
 
-            /* AES Key Wrap ciphertext is at least two semiblocks: one data
-             * semiblock plus the 8-byte integrity check value. */
+            /* AES Key Wrap ciphertext is at least three semiblocks: two data
+             * semiblocks plus the 8-byte integrity check value. */
             if (!CK_ULONG_FITS_WORD32(ulEncryptedDataLen) ||
-                ulEncryptedDataLen < 2 * KEYWRAP_BLOCK_SIZE ||
+                ulEncryptedDataLen < 3 * KEYWRAP_BLOCK_SIZE ||
                 (ulEncryptedDataLen % KEYWRAP_BLOCK_SIZE) != 0) {
                 WP11_Session_AbortOp(session);
                 return CKR_ENCRYPTED_DATA_LEN_RANGE;
@@ -11596,6 +11615,52 @@ CK_RV C_GenerateKeyPair(CK_SESSION_HANDLE hSession,
     return rv;
 }
 
+#ifndef NO_AES
+/**
+ * Get the IV of an AES mechanism that wraps or unwraps a key.
+ *
+ * @param  pMechanism  [in]   Mechanism with parameters.
+ * @param  iv          [out]  IV of the mechanism, NULL for none or the
+ *                            default. For CKM_AES_KEY_WRAP_PAD it is the
+ *                            4-byte AIV prefix, as in KeyWrapIv().
+ * @return  CKR_MECHANISM_PARAM_INVALID when the parameters are not valid.
+ *          CKR_MECHANISM_INVALID when the mechanism is not built.
+ *          CKR_OK on success.
+ */
+static CK_RV AesWrapIv(CK_MECHANISM_PTR pMechanism, byte** iv)
+{
+#ifdef HAVE_AES_KEYWRAP
+    word32 ivLen;
+#endif
+
+    switch (pMechanism->mechanism) {
+#ifdef HAVE_AES_KEYWRAP
+        case CKM_AES_KEY_WRAP:
+        case CKM_AES_KEY_WRAP_PAD:
+            return KeyWrapIv(pMechanism, iv, &ivLen);
+#endif
+#ifdef HAVE_AES_CBC
+        case CKM_AES_CBC_PAD:
+            if (pMechanism->pParameter == NULL ||
+                    pMechanism->ulParameterLen != AES_IV_SIZE)
+                return CKR_MECHANISM_PARAM_INVALID;
+            break;
+#endif
+#ifdef HAVE_AESECB
+        case CKM_AES_ECB:
+            if (pMechanism->pParameter != NULL ||
+                    pMechanism->ulParameterLen != 0)
+                return CKR_MECHANISM_PARAM_INVALID;
+            break;
+#endif
+        default:
+            return CKR_MECHANISM_INVALID;
+    }
+    *iv = (byte*)pMechanism->pParameter;
+    return CKR_OK;
+}
+#endif
+
 /**
  * Wrap a key using another key.
  *
@@ -11620,9 +11685,17 @@ CK_RV C_GenerateKeyPair(CK_SESSION_HANDLE hSession,
  *          when the key class/type combination is not supported for
  *          wrapping, or when an EC private key has no private scalar in
  *          software, as for a key generated on a TPM.
- *          CKR_USER_NOT_LOGGED_IN when a logout scrubbed the key value.
+ *          CKR_USER_NOT_LOGGED_IN when a logout scrubbed the value of hKey
+ *          or of an AES hWrappingKey.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
  *          type of operation.
+ *          CKR_FUNCTION_FAILED when the AES operation fails.
+ *          CKR_MECHANISM_PARAM_INVALID when the mechanism parameter is not
+ *          valid for the mechanism.
+ *          CKR_BUFFER_TOO_SMALL when pWrappedKey is too small.
+ *          CKR_KEY_SIZE_RANGE when the key's encoding has a length the
+ *          mechanism cannot wrap.
+ *          CKR_HOST_MEMORY when dynamic memory allocation fails.
  */
 static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
                             CK_MECHANISM_PTR pMechanism,
@@ -11643,6 +11716,8 @@ static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
 #ifndef NO_AES
     byte* padBuff;
     word32 padSize;
+    byte* iv = NULL;
+    word32 wrapSz;
 #endif
     CK_BBOOL getVar;
     CK_ULONG getVarLen = sizeof(CK_BBOOL);
@@ -11801,7 +11876,6 @@ static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
 
     switch (pMechanism->mechanism) {
 #ifndef NO_AES
-        /* These unwrap mechanisms can be supported with high level C_Encrypt */
 #ifdef HAVE_AES_KEYWRAP
         case CKM_AES_KEY_WRAP:
         case CKM_AES_KEY_WRAP_PAD:
@@ -11857,18 +11931,50 @@ static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
             else
         #endif
             {
-                rv = EncryptInit(hSession, pMechanism, hWrappingKey, 1);
+                rv = AesWrapIv(pMechanism, &iv);
                 if (rv != CKR_OK)
                     goto err_out;
+                if (pMechanism->mechanism == CKM_AES_KEY_WRAP &&
+                        (serialSize < 2 * KEYWRAP_BLOCK_SIZE ||
+                         (serialSize % KEYWRAP_BLOCK_SIZE) != 0)) {
+                    rv = CKR_KEY_SIZE_RANGE;
+                    goto err_out;
+                }
 
-                rv = C_Encrypt(hSession, serialBuff, serialSize, pWrappedKey,
-                    pulWrappedKeyLen);
-                /* C_WrapKey is single-part: a length query or a short buffer
-                 * leaves C_Encrypt's operation active, which would make the
-                 * caller's next C_WrapKey fail with CKR_OPERATION_ACTIVE. */
-                WP11_Session_AbortOp(session);
+                if (pMechanism->mechanism == CKM_AES_KEY_WRAP)
+                    wrapSz = serialSize + KEYWRAP_BLOCK_SIZE;
+                else if (pMechanism->mechanism == CKM_AES_KEY_WRAP_PAD)
+                    wrapSz = KWP_WRAP_SZ(serialSize);
+                else if (pMechanism->mechanism == CKM_AES_CBC_PAD) {
+                    wrapSz = (serialSize & ~(word32)(AES_BLOCK_SIZE - 1)) +
+                             AES_BLOCK_SIZE;
+                }
+                else
+                    wrapSz = serialSize;
+                if (pWrappedKey == NULL) {
+                    *pulWrappedKeyLen = wrapSz;
+                    goto err_out;
+                }
+                if (*pulWrappedKeyLen < wrapSz) {
+                    *pulWrappedKeyLen = wrapSz;
+                    rv = CKR_BUFFER_TOO_SMALL;
+                    goto err_out;
+                }
+
+                ret = WP11_Aes_WrapKey(pMechanism->mechanism, iv, wrappingKey,
+                                       serialBuff, serialSize, pWrappedKey,
+                                       &wrapSz);
+                if (ret == MEMORY_E)
+                    rv = CKR_HOST_MEMORY;
+                else if (ret == WP11_OBJECT_ALREADY_REMOVED)
+                    rv = CKR_WRAPPING_KEY_HANDLE_INVALID;
+                else if (ret == BAD_STATE_E)
+                    rv = UndecodedKeyRv(WP11_Session_GetSlot(session));
+                else if (ret != 0)
+                    rv = CKR_FUNCTION_FAILED;
                 if (rv != CKR_OK)
                     goto err_out;
+                *pulWrappedKeyLen = wrapSz;
             }
             break;
 #endif
@@ -11979,12 +12085,18 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
  *          is not valid.
  *          CKR_WRAPPED_KEY_INVALID when the wrapped key does not unwrap to a
  *          valid key.
+ *          CKR_USER_NOT_LOGGED_IN when a logout scrubbed the unwrapping key's
+ *          value.
  *          CKR_OK on success.
  *          CKR_TEMPLATE_INCONSISTENT when the template's key type cannot be
  *          unwrapped, the template gives a CKA_VALUE, or the template's
  *          CKA_EC_PARAMS names another curve than the wrapped EC key.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
  *          type of operation.
+ *          CKR_FUNCTION_FAILED when the AES operation fails.
+ *          CKR_MECHANISM_PARAM_INVALID when the mechanism parameter is not
+ *          valid for the mechanism.
+ *          CKR_HOST_MEMORY when dynamic memory allocation fails.
  */
 static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
                               CK_MECHANISM_PTR pMechanism,
@@ -12007,6 +12119,11 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
     CK_ULONG ulUnwrappedLen = ulWrappedKeyLen;
 #ifndef NO_RSA
     word32 decryptedLen;
+#endif
+#ifndef NO_AES
+    byte* iv = NULL;
+    word32 unwrapSz;
+    CK_ULONG minSz;
 #endif
 
     WOLFPKCS11_ENTER("C_UnwrapKey");
@@ -12111,7 +12228,6 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
     wrapkeyType = WP11_Object_GetType(unwrappingKey);
 
     switch (pMechanism->mechanism) {
-        /* These unwrap mechanisms can be supported with high level C_Decrypt */
 #ifndef NO_AES
 #ifdef HAVE_AES_KEYWRAP
         case CKM_AES_KEY_WRAP:
@@ -12122,24 +12238,44 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
 
             if (wrapkeyType != CKK_AES)
                 return CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT;
+            rv = AesWrapIv(pMechanism, &iv);
+            if (rv != CKR_OK)
+                return rv;
+
+            if (pMechanism->mechanism == CKM_AES_KEY_WRAP ||
+                    pMechanism->mechanism == CKM_AES_KEY_WRAP_PAD) {
+                minSz = (pMechanism->mechanism == CKM_AES_KEY_WRAP) ?
+                    3 * KEYWRAP_BLOCK_SIZE : 2 * KEYWRAP_BLOCK_SIZE;
+                if (ulWrappedKeyLen < minSz ||
+                        (ulWrappedKeyLen % KEYWRAP_BLOCK_SIZE) != 0)
+                    return CKR_WRAPPED_KEY_LEN_RANGE;
+            }
+            else if ((ulWrappedKeyLen % AES_BLOCK_SIZE) != 0) {
+                return CKR_WRAPPED_KEY_LEN_RANGE;
+            }
 
             workBuffer = (byte*)XMALLOC(ulWrappedKeyLen, NULL,
                 DYNAMIC_TYPE_TMP_BUFFER);
             if (workBuffer == NULL)
                 return CKR_HOST_MEMORY;
 
-            rv = DecryptInit(hSession, pMechanism, hUnwrappingKey, 1);
-            if (rv != CKR_OK)
-                goto err_out;
-
-            rv = C_Decrypt(hSession, pWrappedKey, ulWrappedKeyLen, workBuffer,
-                &ulUnwrappedLen);
-            if (rv == CKR_ENCRYPTED_DATA_LEN_RANGE)
-                rv = CKR_WRAPPED_KEY_LEN_RANGE;
-            else if (rv == CKR_ENCRYPTED_DATA_INVALID)
+            unwrapSz = (word32)ulWrappedKeyLen;
+            ret = WP11_Aes_UnwrapKey(pMechanism->mechanism, iv, unwrappingKey,
+                                     pWrappedKey, (word32)ulWrappedKeyLen,
+                                     workBuffer, &unwrapSz);
+            if (ret == MEMORY_E)
+                rv = CKR_HOST_MEMORY;
+            else if (ret == WP11_OBJECT_ALREADY_REMOVED)
+                rv = CKR_UNWRAPPING_KEY_HANDLE_INVALID;
+            else if (ret == BAD_STATE_E)
+                rv = UndecodedKeyRv(WP11_Session_GetSlot(session));
+            else if (ret == BAD_KEYWRAP_IV_E || ret == BAD_PADDING_E)
                 rv = CKR_WRAPPED_KEY_INVALID;
+            else if (ret != 0)
+                rv = CKR_FUNCTION_FAILED;
             if (rv != CKR_OK)
                 goto err_out;
+            ulUnwrappedLen = unwrapSz;
 
             /* ECB zero pads; a 32 byte AES value may be a padded AES-192 key. */
             if (pMechanism->mechanism == CKM_AES_ECB &&

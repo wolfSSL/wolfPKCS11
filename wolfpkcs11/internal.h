@@ -341,6 +341,9 @@ C_EXTRA_FLAGS="-DWOLFSSL_PUBLIC_MP -DWC_RSA_DIRECT"
 /* Public-object key encrypted under a key encryption key: IV, key and tag. */
 #define WP11_PUB_KEY_WRAP_SZ           (12 + 32 + 16)
 
+/* RFC 5649 alternative initial value prefix, the CKM_AES_KEY_WRAP_PAD IV. */
+#define WP11_KWP_AIV_SZ                4
+
 /* Operation session has initialized for. */
 #define WP11_INIT_AES_CBC_ENC          0x0001
 #define WP11_INIT_AES_CBC_DEC          0x0002
@@ -1006,6 +1009,13 @@ WP11_LOCAL int WP11_AesKeyWrapPad_Encrypt(unsigned char* plain, word32 plainSz,
         unsigned char* enc, word32* encSz, WP11_Session* session);
 WP11_LOCAL int WP11_AesKeyWrapPad_Decrypt(unsigned char* enc, word32 encSz,
         unsigned char* dec, word32* decSz, WP11_Session* session);
+
+WP11_LOCAL int WP11_Aes_WrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
+        WP11_Object* secret, unsigned char* in, word32 inSz,
+        unsigned char* out, word32* outSz);
+WP11_LOCAL int WP11_Aes_UnwrapKey(CK_MECHANISM_TYPE mech, unsigned char* iv,
+        WP11_Object* secret, unsigned char* in, word32 inSz,
+        unsigned char* out, word32* outSz);
 
 WP11_LOCAL int WP11_AesCts_Encrypt(unsigned char* plain, word32 plainSz,
                         unsigned char* enc, word32* encSz,

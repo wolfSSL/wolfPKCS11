@@ -129,6 +129,7 @@ static CK_RV create_key(CK_SESSION_HANDLE session, CK_KEY_TYPE keyType,
         { CKA_ENCRYPT,     &yes,      sizeof(yes)      },
         { CKA_SIGN,        &yes,      sizeof(yes)      },
         { CKA_WRAP,        &yes,      sizeof(yes)      },
+        { CKA_UNWRAP,      &yes,      sizeof(yes)      },
         { CKA_VALUE,       keyValue,  sizeof(keyValue) },
     };
 
@@ -499,6 +500,78 @@ static void logout_during_wrap(CK_SLOT_ID slot)
     if (session != CK_INVALID_HANDLE)
         funcList->C_CloseSession(session);
 }
+
+/* A logout after the key checks fails AES wrap and unwrap: not logged in for a
+ * private token key, handle invalid for a private session key. */
+static void logout_during_aes_wrap(CK_SLOT_ID slot, CK_BBOOL onToken,
+                                   const char* name)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE wrapKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unwrapped = CK_INVALID_HANDLE;
+    CK_MECHANISM mech = { CKM_AES_KEY_WRAP, NULL, 0 };
+    CK_OBJECT_CLASS keyClass = CKO_SECRET_KEY;
+    CK_KEY_TYPE keyType = CKK_GENERIC_SECRET;
+    CK_BBOOL no = CK_FALSE;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,    &keyClass, sizeof(keyClass) },
+        { CKA_KEY_TYPE, &keyType,  sizeof(keyType)  },
+        { CKA_PRIVATE,  &no,       sizeof(no)       },
+    };
+    unsigned char wrapped[64];
+    CK_ULONG wrappedLen = sizeof(wrapped);
+    CK_RV wrapRv = onToken ? CKR_USER_NOT_LOGGED_IN :
+        CKR_WRAPPING_KEY_HANDLE_INVALID;
+    CK_RV unwrapRv = onToken ? CKR_USER_NOT_LOGGED_IN :
+        CKR_UNWRAPPING_KEY_HANDLE_INVALID;
+
+    printf("--- logout between key checks and AES wrap or unwrap: %s ---\n",
+           name);
+    rv = open_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = login(session);
+    if (rv == CKR_OK)
+        rv = create_key(session, CKK_AES, onToken, CK_TRUE, &wrapKey);
+    if (rv == CKR_OK)
+        rv = create_key(session, CKK_GENERIC_SECRET, CK_FALSE, CK_FALSE, &key);
+    CHECK_RV(rv, "create private wrapping key and public key", CKR_OK);
+    if (rv == CKR_OK) {
+        arm_logout(WP11_Test_SetKeyDecodedHook, session, 2);
+        rv = funcList->C_WrapKey(session, &mech, wrapKey, key, wrapped,
+                                 &wrappedLen);
+        WP11_Test_SetKeyDecodedHook(NULL);
+        CHECK_RV(hookRv, "C_Logout inside C_WrapKey", CKR_OK);
+        CHECK_RV(rv, "AES wrap after logout", wrapRv);
+        rv = login(session);
+    }
+    if (rv == CKR_OK && !onToken)
+        rv = create_key(session, CKK_AES, CK_FALSE, CK_TRUE, &wrapKey);
+    if (rv == CKR_OK) {
+        wrappedLen = sizeof(wrapped);
+        rv = funcList->C_WrapKey(session, &mech, wrapKey, key, wrapped,
+                                 &wrappedLen);
+        CHECK_RV(rv, "AES wrap while logged in", CKR_OK);
+    }
+    if (rv == CKR_OK) {
+        arm_logout(WP11_Test_SetKeyDecodedHook, session, 1);
+        rv = funcList->C_UnwrapKey(session, &mech, wrapKey, wrapped,
+                                   wrappedLen, tmpl,
+                                   sizeof(tmpl) / sizeof(*tmpl), &unwrapped);
+        WP11_Test_SetKeyDecodedHook(NULL);
+        CHECK_RV(hookRv, "C_Logout inside C_UnwrapKey", CKR_OK);
+        CHECK_RV(rv, "AES unwrap after logout", unwrapRv);
+    }
+    if (session != CK_INVALID_HANDLE) {
+        if (unwrapped != CK_INVALID_HANDLE)
+            funcList->C_DestroyObject(session, unwrapped);
+        (void)login(session);
+        if (wrapKey != CK_INVALID_HANDLE)
+            funcList->C_DestroyObject(session, wrapKey);
+        funcList->C_CloseSession(session);
+    }
+}
 #endif
 
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
@@ -596,6 +669,12 @@ int main(int argc, char* argv[])
 #if defined(DEBUG_WOLFPKCS11) && defined(HAVE_AES_KEYWRAP)
     if (rv == CKR_OK)
         logout_during_wrap(slot);
+    if (rv == CKR_OK)
+        logout_during_aes_wrap(slot, CK_TRUE, "private token key");
+#ifndef WOLFPKCS11_NSS
+    if (rv == CKR_OK)
+        logout_during_aes_wrap(slot, CK_FALSE, "private session key");
+#endif
 #endif
 #if defined(DEBUG_WOLFPKCS11) && defined(HAVE_ECC)
     if (rv == CKR_OK)

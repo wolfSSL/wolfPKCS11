@@ -19,10 +19,11 @@
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  *
  * Regression test for issue F-3852: C_Decrypt with CKM_AES_KEY_WRAP and
- * CKM_AES_KEY_WRAP_PAD must reject ciphertext shorter than two semiblocks
- * (2 * 8 = 16 bytes, RFC 3394) with CKR_ENCRYPTED_DATA_LEN_RANGE. Without that
- * guard the length subtraction (decDataLen = ulEncryptedDataLen - 8) underflows
- * and an undersized ciphertext reaches WP11_AesKeyWrap_Decrypt.
+ * CKM_AES_KEY_WRAP_PAD must reject ciphertext shorter than three semiblocks
+ * (24 bytes, RFC 3394) and two semiblocks (16 bytes, RFC 5649) respectively
+ * with CKR_ENCRYPTED_DATA_LEN_RANGE. Without that guard an undersized
+ * ciphertext reaches the unwrap, and one under 8 bytes underflows the length
+ * subtraction (decDataLen = ulEncryptedDataLen - 8).
  */
 
 #ifdef HAVE_CONFIG_H
@@ -53,8 +54,9 @@
 #define KW_LEN_TEST_DIR "./store/aes_keywrap_decrypt_len_test"
 #define WOLFPKCS11_TOKEN_FILENAME "wp11_token_0000000000000001"
 
-/* RFC 3394 minimum wrapped length: two 8-byte semiblocks */
-#define KW_MIN_CT_LEN  16
+/* Minimum wrapped lengths: RFC 3394 three and RFC 5649 two 8-byte semiblocks */
+#define KW_MIN_CT_LEN   24
+#define KWP_MIN_CT_LEN  16
 
 static int test_passed = 0;
 static int test_failed = 0;
@@ -226,15 +228,17 @@ static CK_RV create_aes_128_key(CK_SESSION_HANDLE session,
 
 /*
  * For a given key-wrap mechanism, verify:
- *  - ciphertext shorter than 2 semiblocks (0, 8, 15 bytes) is rejected with
- *    CKR_ENCRYPTED_DATA_LEN_RANGE (operation re-initialized between attempts);
- *  - boundary length 16 is NOT rejected by the length check (catches a
+ *  - ciphertext shorter than minLen (0, minLen - 8, minLen - 1 bytes) is
+ *    rejected with CKR_ENCRYPTED_DATA_LEN_RANGE (operation re-initialized
+ *    between attempts);
+ *  - boundary length minLen is NOT rejected by the length check (catches a
  *    '<' -> '<=' mutation): a size query returns CKR_OK with a derived length
- *    of 8, and the real decrypt of garbage reaches WP11_AesKeyWrap_Decrypt and
+ *    of minLen - 8, and the real decrypt of garbage reaches the unwrap and
  *    fails the integrity check with CKR_ENCRYPTED_DATA_INVALID.
  */
 static int test_keywrap_mech(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE key,
-                             CK_MECHANISM_TYPE mechType, const char* name)
+                             CK_MECHANISM_TYPE mechType, const char* name,
+                             CK_ULONG minLen)
 {
     CK_RV ret;
     CK_MECHANISM mech;
@@ -251,8 +255,8 @@ static int test_keywrap_mech(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE key,
     mech.ulParameterLen = 0;
 
     shortLens[0] = 0;
-    shortLens[1] = 8;
-    shortLens[2] = KW_MIN_CT_LEN - 1; /* 15 */
+    shortLens[1] = minLen - 8;
+    shortLens[2] = minLen - 1;
     XMEMSET(encBuf, 0, sizeof(encBuf));
 
     for (i = 0; i < 3; i++) {
@@ -272,25 +276,26 @@ static int test_keywrap_mech(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE key,
     ret = funcList->C_DecryptInit(session, &mech, key);
     CHECK_CKR(ret, msg, CKR_OK);
 
-    snprintf(msg, sizeof(msg), "%s: C_Decrypt boundary len=16 not "
-             "length-rejected", name);
+    snprintf(msg, sizeof(msg), "%s: C_Decrypt boundary len=%lu not "
+             "length-rejected", name, (unsigned long)minLen);
     decSz = 0;
-    ret = funcList->C_Decrypt(session, encBuf, KW_MIN_CT_LEN, NULL, &decSz);
+    ret = funcList->C_Decrypt(session, encBuf, minLen, NULL, &decSz);
     CHECK_CKR(ret, msg, CKR_OK);
 
-    if (decSz != KW_MIN_CT_LEN - 8) {
-        fprintf(stderr, "FAIL: %s: expected derived length 8, got %lu\n",
-                name, (unsigned long)decSz);
+    if (decSz != minLen - 8) {
+        fprintf(stderr, "FAIL: %s: expected derived length %lu, got %lu\n",
+                name, (unsigned long)(minLen - 8), (unsigned long)decSz);
         test_failed++;
         result = -1;
         goto cleanup;
     }
-    printf("PASS: %s: boundary derived length is 8\n", name);
+    printf("PASS: %s: boundary derived length is %lu\n", name,
+           (unsigned long)(minLen - 8));
     test_passed++;
 
     snprintf(msg, sizeof(msg), "%s: C_Decrypt boundary reaches unwrap", name);
     decSz = sizeof(dec);
-    ret = funcList->C_Decrypt(session, encBuf, KW_MIN_CT_LEN, dec, &decSz);
+    ret = funcList->C_Decrypt(session, encBuf, minLen, dec, &decSz);
     CHECK_CKR(ret, msg, CKR_ENCRYPTED_DATA_INVALID);
 
 cleanup:
@@ -382,10 +387,10 @@ static int aes_keywrap_decrypt_len_test(void)
     }
 
     if (test_keywrap_mech(session, key, CKM_AES_KEY_WRAP,
-                          "AES_KEY_WRAP") != 0)
+                          "AES_KEY_WRAP", KW_MIN_CT_LEN) != 0)
         result = -1;
     if (test_keywrap_mech(session, key, CKM_AES_KEY_WRAP_PAD,
-                          "AES_KEY_WRAP_PAD") != 0)
+                          "AES_KEY_WRAP_PAD", KWP_MIN_CT_LEN) != 0)
         result = -1;
 
     pkcs11_close_session(session);
