@@ -10747,38 +10747,16 @@ CK_RV C_GenerateKey(CK_SESSION_HANDLE hSession,
 }
 
 
-/**
- * Generate a public/private key pair into new key objects.
- *
- * @param  hSession                    [in]   Handle of session.
- * @param  pMechanism                  [in]   Type of operation to perform with
- *                                            parameters.
- * @param  pPublicKeyTemplate          [in]   Array of attributes to create
- *                                            public key object with.
- * @param  ulPublicKeyAttributeCount   [in]   Count of public key attriubues in
- *                                            the array.
- * @param  pPrivateKeyTemplate         [in]   Array of attributes to create
- *                                            private key object with.
- * @param  ulPrivateKeyAttributeCount  [in]   Count of private key attriubues in
- *                                            the array.
- * @param  phPublicKey                 [out]  Handle to new public key object.
- * @param  phPrivateKey                [out]  Handle to new private key object.
- * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
- *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
- *          CKR_ARGUMENTS_BAD when pMechanism, pPublicKeyTemplate,
- *          pPrivateKeyTemplate, phPublicKey or phPrivateKey is NULL.
- *          CKR_MECHANISM_PARAM_INVALID when mechanism's parameters are not
- *          valid for the operation.
- *          CKR_ATTRIBUTE_VALUE_INVALID when attribute value is not valid for
- *          data type.
- *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
- *          CKR_FUNCTION_FAILED when setting an attribute fails.
- *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
- *          type of operation.
- *          CKR_OK on success.
- */
 /* Reject a key-pair template whose CKA_CLASS or CKA_KEY_TYPE, in any position,
- * disagrees with the class and type the mechanism implies. */
+ * disagrees with the class and type the mechanism implies.
+ *
+ * Also reject a template that gives a value the mechanism computes, which
+ * PKCS#11 does not allow for key generation. The generated key replaces such a
+ * value, and a private part given on the public template is left in the
+ * public key object. No key pair mechanism takes a CKA_VALUE. PKCS#11 gives an
+ * EC private key no CKA_EC_POINT, but NSS sends an empty one on some private
+ * keys (see SetAttributeValue), so it is refused on the public template
+ * only. */
 static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
                                CK_OBJECT_CLASS expectClass,
                                CK_KEY_TYPE expectType)
@@ -10790,19 +10768,39 @@ static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
     for (i = 0; i < (int)ulCount; i++) {
         CK_ATTRIBUTE* attr = &pTemplate[i];
 
-        if (attr->type == CKA_CLASS) {
-            if (attr->pValue == NULL ||
-                    attr->ulValueLen != sizeof(CK_OBJECT_CLASS))
-                return CKR_ATTRIBUTE_VALUE_INVALID;
-            if (*(CK_OBJECT_CLASS*)attr->pValue != expectClass)
+        switch (attr->type) {
+            case CKA_CLASS:
+                if (attr->pValue == NULL ||
+                        attr->ulValueLen != sizeof(CK_OBJECT_CLASS))
+                    return CKR_ATTRIBUTE_VALUE_INVALID;
+                if (*(CK_OBJECT_CLASS*)attr->pValue != expectClass)
+                    return CKR_TEMPLATE_INCONSISTENT;
+                break;
+            case CKA_KEY_TYPE:
+                if (attr->pValue == NULL ||
+                        attr->ulValueLen != sizeof(CK_KEY_TYPE))
+                    return CKR_ATTRIBUTE_VALUE_INVALID;
+                if (*(CK_KEY_TYPE*)attr->pValue != expectType)
+                    return CKR_TEMPLATE_INCONSISTENT;
+                break;
+            case CKA_VALUE:
                 return CKR_TEMPLATE_INCONSISTENT;
-        }
-        else if (attr->type == CKA_KEY_TYPE) {
-            if (attr->pValue == NULL ||
-                    attr->ulValueLen != sizeof(CK_KEY_TYPE))
-                return CKR_ATTRIBUTE_VALUE_INVALID;
-            if (*(CK_KEY_TYPE*)attr->pValue != expectType)
-                return CKR_TEMPLATE_INCONSISTENT;
+            case CKA_EC_POINT:
+                if (expectType == CKK_EC && expectClass == CKO_PUBLIC_KEY)
+                    return CKR_TEMPLATE_INCONSISTENT;
+                break;
+            case CKA_MODULUS:
+            case CKA_PRIVATE_EXPONENT:
+            case CKA_PRIME_1:
+            case CKA_PRIME_2:
+            case CKA_EXPONENT_1:
+            case CKA_EXPONENT_2:
+            case CKA_COEFFICIENT:
+                if (expectType == CKK_RSA)
+                    return CKR_TEMPLATE_INCONSISTENT;
+                break;
+            default:
+                break;
         }
     }
 
@@ -11050,6 +11048,41 @@ static CK_RV MlKeyPairGenCheck(CK_ATTRIBUTE_PTR pPublicKeyTemplate,
 }
 #endif
 
+/**
+ * Generate a public/private key pair into new key objects.
+ *
+ * @param  hSession                    [in]   Handle of session.
+ * @param  pMechanism                  [in]   Type of operation to perform with
+ *                                            parameters.
+ * @param  pPublicKeyTemplate          [in]   Array of attributes to create
+ *                                            public key object with.
+ * @param  ulPublicKeyAttributeCount   [in]   Count of public key attributes in
+ *                                            the array.
+ * @param  pPrivateKeyTemplate         [in]   Array of attributes to create
+ *                                            private key object with.
+ * @param  ulPrivateKeyAttributeCount  [in]   Count of private key attributes in
+ *                                            the array.
+ * @param  phPublicKey                 [out]  Handle to new public key object.
+ * @param  phPrivateKey                [out]  Handle to new private key object.
+ * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
+ *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
+ *          CKR_ARGUMENTS_BAD when pMechanism, pPublicKeyTemplate,
+ *          pPrivateKeyTemplate, phPublicKey or phPrivateKey is NULL.
+ *          CKR_MECHANISM_PARAM_INVALID when mechanism's parameters are not
+ *          valid for the operation.
+ *          CKR_ATTRIBUTE_VALUE_INVALID when attribute value is not valid for
+ *          data type.
+ *          CKR_TEMPLATE_INCONSISTENT when a template names a class or key
+ *          type other than the generated key's, or gives a value the
+ *          mechanism computes: CKA_VALUE, an EC public key's CKA_EC_POINT,
+ *          or an RSA key's CKA_MODULUS, CKA_PRIVATE_EXPONENT, CKA_PRIME_1,
+ *          CKA_PRIME_2, CKA_EXPONENT_1, CKA_EXPONENT_2 or CKA_COEFFICIENT.
+ *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
+ *          CKR_FUNCTION_FAILED when setting an attribute fails.
+ *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
+ *          type of operation.
+ *          CKR_OK on success.
+ */
 static CK_RV wp11_C_GenerateKeyPair(CK_SESSION_HANDLE hSession,
                                     CK_MECHANISM_PTR pMechanism,
                                     CK_ATTRIBUTE_PTR pPublicKeyTemplate,
