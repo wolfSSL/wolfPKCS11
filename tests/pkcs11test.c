@@ -6386,7 +6386,9 @@ static CK_RV test_private_key_secure_defaults(void* args)
 #endif
 
 #if (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)) || defined(HAVE_ECC) || \
-    !defined(NO_DH)
+    !defined(NO_DH) || \
+    (!defined(NO_RSA) && !defined(NO_AES) && defined(HAVE_AES_CBC) && \
+     !defined(WOLFPKCS11_NO_STORE) && defined(OPENSSL_EXTRA))
 /* Count the objects of a key type that the session can find. */
 static CK_RV count_key_objects(CK_SESSION_HANDLE session, CK_KEY_TYPE keyType,
                                CK_ULONG* count)
@@ -6419,7 +6421,10 @@ static CK_RV count_key_objects(CK_SESSION_HANDLE session, CK_KEY_TYPE keyType,
 
     return ret;
 }
+#endif
 
+#if (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)) || defined(HAVE_ECC) || \
+    !defined(NO_DH)
 /* Generate a key pair with each extra attribute in turn added to the end of
  * the public template, then of the private template. The extra attributes are
  * values the mechanism computes, so each call must fail with
@@ -8033,6 +8038,95 @@ static CK_RV test_rsa_wrap_unwrap_key(void* args)
     funcList->C_DestroyObject(session, wrappingPubKey);
     funcList->C_DestroyObject(session, key);
     funcList->C_DestroyObject(session, unwrappedKey);
+
+    return ret;
+}
+#endif
+
+#if !defined(NO_RSA) && !defined(NO_AES) && defined(HAVE_AES_CBC) && \
+    !defined(WOLFPKCS11_NO_STORE) && \
+    (defined(WOLFSSL_KEY_GEN) || defined(OPENSSL_EXTRA))
+/* An RSA private key's components come from the wrapped key, so an unwrap
+ * template that gives one is refused and no key is made, even when its value
+ * matches the wrapped key's. */
+static CK_RV test_rsa_unwrap_key_components(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    byte iv[16];
+    CK_MECHANISM mech = { CKM_AES_CBC_PAD, iv, sizeof(iv) };
+    CK_OBJECT_HANDLE wrappingKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE privKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    byte wrappedKey[2048];
+    CK_ULONG wrappedKeyLen = sizeof(wrappedKey);
+    CK_ULONG before = 0;
+    CK_ULONG after = 0;
+    CK_ATTRIBUTE components[] = {
+        { CKA_MODULUS,          rsa_2048_modulus,  sizeof(rsa_2048_modulus)  },
+        { CKA_PUBLIC_EXPONENT,  rsa_2048_pub_exp,  sizeof(rsa_2048_pub_exp)  },
+        { CKA_PRIVATE_EXPONENT, rsa_2048_priv_exp, sizeof(rsa_2048_priv_exp) },
+        { CKA_PRIME_1,          rsa_2048_p,        sizeof(rsa_2048_p)        },
+        { CKA_PRIME_2,          rsa_2048_q,        sizeof(rsa_2048_q)        },
+        { CKA_EXPONENT_1,       rsa_2048_dP,       sizeof(rsa_2048_dP)       },
+        { CKA_EXPONENT_2,       rsa_2048_dQ,       sizeof(rsa_2048_dQ)       },
+        { CKA_COEFFICIENT,      rsa_2048_u,        sizeof(rsa_2048_u)        },
+    };
+    int compCnt = (int)(sizeof(components) / sizeof(*components));
+    /* The last entry takes each component in turn. */
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,    &privKeyClass, sizeof(privKeyClass) },
+        { CKA_KEY_TYPE, &rsaKeyType,   sizeof(rsaKeyType)   },
+        { CKA_TOKEN,    &ckFalse,      sizeof(ckFalse)      },
+        { CKA_DECRYPT,  &ckTrue,       sizeof(ckTrue)       },
+        { CKA_MODULUS,  NULL,          0                    },
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    int i;
+
+    memset(iv, 0, sizeof(iv));
+
+    ret = get_aes_128_key(session, NULL, 0, &wrappingKey);
+    if (ret == CKR_OK)
+        ret = get_rsa_priv_key(session, NULL, 0, CK_TRUE, &privKey);
+    if (ret == CKR_OK) {
+        ret = funcList->C_WrapKey(session, &mech, wrappingKey, privKey,
+                                  wrappedKey, &wrappedKeyLen);
+        CHECK_CKR(ret, "Wrap RSA private key with AES-CBC-PAD");
+    }
+    if (ret == CKR_OK)
+        ret = count_key_objects(session, CKK_RSA, &before);
+
+    for (i = 0; ret == CKR_OK && i < compCnt; i++) {
+        tmpl[tmplCnt - 1] = components[i];
+        key = CK_INVALID_HANDLE;
+        ret = funcList->C_UnwrapKey(session, &mech, wrappingKey, wrappedKey,
+                                    wrappedKeyLen, tmpl, tmplCnt, &key);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "RSA private key unwrap with a key component");
+        if (ret == CKR_OK) {
+            CHECK_COND(key == CK_INVALID_HANDLE, ret,
+                       "No key for an unwrap template with a key component");
+        }
+    }
+
+    if (ret == CKR_OK)
+        ret = count_key_objects(session, CKK_RSA, &after);
+    if (ret == CKR_OK) {
+        CHECK_COND(after == before, ret,
+                   "Refused RSA private key unwraps made no object");
+    }
+
+    /* The same wrapped key unwraps without the component. */
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &mech, wrappingKey, wrappedKey,
+                                    wrappedKeyLen, tmpl, tmplCnt - 1, &key);
+        CHECK_CKR(ret, "RSA private key unwrap without key components");
+    }
+
+    funcList->C_DestroyObject(session, key);
+    funcList->C_DestroyObject(session, privKey);
+    funcList->C_DestroyObject(session, wrappingKey);
 
     return ret;
 }
@@ -22046,6 +22140,11 @@ static TEST_FUNC testFunc[] = {
 #endif /* HAVE_AES_KEYWRAP && !WOLFPKCS11_NO_STORE */
 #if (!defined(NO_RSA) && !defined(WOLFPKCS11_NO_STORE))
     PKCS11TEST_FUNC_SESS_DECL(test_rsa_wrap_unwrap_key),
+#endif
+#if !defined(NO_RSA) && !defined(NO_AES) && defined(HAVE_AES_CBC) && \
+    !defined(WOLFPKCS11_NO_STORE) && \
+    (defined(WOLFSSL_KEY_GEN) || defined(OPENSSL_EXTRA))
+    PKCS11TEST_FUNC_SESS_DECL(test_rsa_unwrap_key_components),
 #endif
 #if defined(WOLFPKCS11_KEYPAIR_GEN_COMMON_LABEL) && \
     defined(HAVE_AES_KEYWRAP) && !defined(WOLFPKCS11_NO_STORE) && \

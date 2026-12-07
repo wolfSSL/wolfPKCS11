@@ -258,6 +258,14 @@ static void test_set_get(CK_SESSION_HANDLE session)
     CK_ATTRIBUTE trustedInner[] = {
         { CKA_TRUSTED, &ckTrue, sizeof(ckTrue) },
     };
+    CK_ATTRIBUTE pubPartInner[] = {
+        { CKA_MODULUS,         keyBytes, sizeof(keyBytes) },
+        { CKA_PUBLIC_EXPONENT, keyBytes, 3                },
+        { CKA_EC_POINT,        keyBytes, sizeof(keyBytes) },
+    };
+    CK_ATTRIBUTE emptyPointInner[] = {
+        { CKA_EC_POINT, NULL, 0 },
+    };
     CK_ATTRIBUTE bad;
     CK_ATTRIBUTE dataTmpl[] = {
         { CKA_CLASS,         &dataClass, sizeof(dataClass) },
@@ -418,6 +426,28 @@ static void test_set_get(CK_SESSION_HANDLE session)
     bad.ulValueLen = sizeof(trustedInner);
     rv = create_secret(session, genericType, 32, NULL, 0, &bad, 1, &obj);
     CHECK_RV(rv, "trusted in unwrap template", CKR_ATTRIBUTE_VALUE_INVALID);
+    /* C_UnwrapKey takes these from the wrapped key, so an unwrap template
+     * cannot give them, but a wrap template can match on them. */
+    for (i = 0; i < TMPL_CNT(pubPartInner); i++) {
+        bad.type = CKA_UNWRAP_TEMPLATE;
+        bad.pValue = &pubPartInner[i];
+        bad.ulValueLen = sizeof(pubPartInner[i]);
+        rv = create_secret(session, genericType, 32, NULL, 0, &bad, 1, &obj);
+        CHECK_RV(rv, "public key part in unwrap template",
+                 CKR_ATTRIBUTE_VALUE_INVALID);
+        bad.type = CKA_WRAP_TEMPLATE;
+        rv = create_secret(session, genericType, 32, NULL, 0, &bad, 1, &obj);
+        CHECK_RV(rv, "wrap template matches a public key part", CKR_OK);
+        if (rv == CKR_OK)
+            funcList->C_DestroyObject(session, obj);
+    }
+    bad.type = CKA_UNWRAP_TEMPLATE;
+    bad.pValue = emptyPointInner;
+    bad.ulValueLen = sizeof(emptyPointInner);
+    rv = create_secret(session, genericType, 32, NULL, 0, &bad, 1, &obj);
+    CHECK_RV(rv, "empty EC point in unwrap template", CKR_OK);
+    if (rv == CKR_OK)
+        funcList->C_DestroyObject(session, obj);
 
     rv = funcList->C_CreateObject(session, dataTmpl, TMPL_CNT(dataTmpl), &obj);
     CHECK_RV(rv, "template on data object", CKR_ATTRIBUTE_TYPE_INVALID);

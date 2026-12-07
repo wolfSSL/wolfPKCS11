@@ -491,7 +491,9 @@ versions may need to update templates or error-handling:
 - `CKA_WRAP_TEMPLATE`, `CKA_UNWRAP_TEMPLATE` and `CKA_DERIVE_TEMPLATE` are
   supported. They are set when a key is created and are read-only after that.
   They cannot hold key material such as `CKA_VALUE`, and a key without a
-  template reads back an empty array.
+  template reads back an empty array. A `CKA_UNWRAP_TEMPLATE` also cannot hold
+  `CKA_MODULUS`, `CKA_PUBLIC_EXPONENT` or a non-empty `CKA_EC_POINT`, which
+  `C_UnwrapKey` takes from the wrapped key.
 - `C_WrapKey` refuses a key that does not match the wrapping key's
   `CKA_WRAP_TEMPLATE` with `CKR_KEY_HANDLE_INVALID`. `C_UnwrapKey` and
   `C_DeriveKey` add the unwrapping or base key's template to the new key's
