@@ -8275,6 +8275,14 @@ static CK_RV wp11_C_SignUpdate(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pPart,
             ret = WP11_Session_UpdateData(session, pPart, (word32)ulPartLen);
             break;
 #endif
+#ifdef WOLFPKCS11_MLDSA
+        case CKM_ML_DSA:
+            if (!WP11_Session_IsOpInitialized(session, WP11_INIT_MLDSA_SIGN))
+                return CKR_OPERATION_NOT_INITIALIZED;
+
+            ret = WP11_Session_UpdateData(session, pPart, (word32)ulPartLen);
+            break;
+#endif
         default:
 #if !defined(NO_RSA) || defined(HAVE_ECC)
             if (IsHashSignOp(session, 0)) {
@@ -8457,6 +8465,38 @@ static CK_RV wp11_C_SignFinal(CK_SESSION_HANDLE hSession,
             sigLen = CK_ULONG_CAP_WORD32(*pulSignatureLen);
             ret = WP11_TLS_MAC_sign(data, dataLen, pSignature, &sigLen,
                                     session);
+            WP11_Session_FreeData(session);
+            if (ret != 0)
+                break;
+            *pulSignatureLen = sigLen;
+            break;
+        }
+#endif
+#ifdef WOLFPKCS11_MLDSA
+        case CKM_ML_DSA: {
+            byte* data = NULL;
+            word32 dataLen = 0;
+
+            if (!WP11_Session_IsOpInitialized(session, WP11_INIT_MLDSA_SIGN))
+                return CKR_OPERATION_NOT_INITIALIZED;
+
+            sigLen = WP11_Mldsa_SigLen(obj);
+            if (sigLen == 0) {
+                WP11_Session_AbortOp(session);
+                return CKR_FUNCTION_FAILED;
+            }
+            if (pSignature == NULL) {
+                *pulSignatureLen = sigLen;
+                return CKR_OK;
+            }
+            if ((CK_ULONG)sigLen > *pulSignatureLen) {
+                *pulSignatureLen = sigLen;
+                return CKR_BUFFER_TOO_SMALL;
+            }
+
+            WP11_Session_GetData(session, &data, &dataLen);
+            ret = WP11_Mldsa_Sign(data, dataLen, pSignature, &sigLen, obj,
+                                  session);
             WP11_Session_FreeData(session);
             if (ret != 0)
                 break;

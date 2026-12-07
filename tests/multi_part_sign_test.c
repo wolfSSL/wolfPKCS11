@@ -18,8 +18,8 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1335, USA
  *
- * Multi-part hash-and-sign (RSA PKCS #1 v1.5, RSA-PSS, ECDSA), AES-ECB and
- * in-place AES-CBC operations against their single-part results.
+ * Multi-part hash-and-sign (RSA PKCS #1 v1.5, RSA-PSS, ECDSA), ML-DSA, AES-ECB
+ * and in-place AES-CBC operations against their single-part results.
  */
 
 #ifdef HAVE_CONFIG_H
@@ -27,6 +27,7 @@
 #endif
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef WOLFSSL_USER_SETTINGS
@@ -39,6 +40,9 @@
     #include <wolfpkcs11/options.h>
 #endif
 #include <wolfpkcs11/pkcs11.h>
+#ifdef WOLFPKCS11_MLDSA
+    #include <wolfssl/wolfcrypt/wc_mldsa.h>
+#endif
 
 #ifndef HAVE_PKCS11_STATIC
 #include <dlfcn.h>
@@ -50,13 +54,26 @@
 #define TEST_DIR "./store/multi_part_sign_test"
 
 #define MSG_LEN     100
-#define MAX_SIG_LEN 512
+#ifdef WOLFPKCS11_MLDSA
+    #define MAX_SIG_LEN WC_MLDSA_44_SIG_SIZE
+#else
+    #define MAX_SIG_LEN 512
+#endif
+
+#if defined(USE_WOLFSSL_MEMORY) && !defined(NO_WOLFSSL_MEMORY) && \
+    !defined(WOLFSSL_STATIC_MEMORY) && !defined(WOLFSSL_DEBUG_MEMORY)
+    #define NULL_ZERO_ALLOC
+#endif
+
+/* check_mech flags */
+#define SIGN_DETERMINISTIC 0x1
+#define SIGN_ONLY          0x2
 
 static CK_BBOOL ckTrue = CK_TRUE;
 static CK_BBOOL ckFalse = CK_FALSE;
 static CK_BYTE msg[MSG_LEN];
 
-#if !defined(NO_RSA) || defined(HAVE_ECC)
+#if !defined(NO_RSA) || defined(HAVE_ECC) || defined(WOLFPKCS11_MLDSA)
 /* Update sizes; 0 is Init then Final with no update, of the empty message. */
 static const CK_ULONG splits[] = { 0, 1, 15, 16, 17, MSG_LEN };
 
@@ -136,7 +153,7 @@ static CK_RV verify_single(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
 /* Multi-part results match single-part ones for every split. */
 static void check_mech(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
                        CK_OBJECT_HANDLE priv, CK_OBJECT_HANDLE pub,
-                       int deterministic, const char* name)
+                       int flags, const char* name)
 {
     CK_RV rv;
     CK_BYTE sigM[MAX_SIG_LEN];
@@ -162,10 +179,12 @@ static void check_mech(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
                  name, (unsigned long)splits[i]);
         CHECK_RV(rv, what, CKR_OK);
 
-        rv = verify_multi(session, mech, pub, splits[i], sigM, sigMLen);
-        snprintf(what, sizeof(what), "%s: verify in %lu-byte parts", name,
-                 (unsigned long)splits[i]);
-        CHECK_RV(rv, what, CKR_OK);
+        if ((flags & SIGN_ONLY) == 0) {
+            rv = verify_multi(session, mech, pub, splits[i], sigM, sigMLen);
+            snprintf(what, sizeof(what), "%s: verify in %lu-byte parts", name,
+                     (unsigned long)splits[i]);
+            CHECK_RV(rv, what, CKR_OK);
+        }
 
         sigSLen = sizeof(sigS);
         rv = sign_single(session, mech, priv, msg_len(splits[i]), sigS,
@@ -176,12 +195,14 @@ static void check_mech(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
         if (rv != CKR_OK)
             continue;
 
-        rv = verify_multi(session, mech, pub, splits[i], sigS, sigSLen);
-        snprintf(what, sizeof(what), "%s: verify C_Sign output in %lu-byte "
-                 "parts", name, (unsigned long)splits[i]);
-        CHECK_RV(rv, what, CKR_OK);
+        if ((flags & SIGN_ONLY) == 0) {
+            rv = verify_multi(session, mech, pub, splits[i], sigS, sigSLen);
+            snprintf(what, sizeof(what), "%s: verify C_Sign output in "
+                     "%lu-byte parts", name, (unsigned long)splits[i]);
+            CHECK_RV(rv, what, CKR_OK);
+        }
 
-        if (deterministic) {
+        if (flags & SIGN_DETERMINISTIC) {
             snprintf(what, sizeof(what), "%s: %lu-byte parts give the C_Sign "
                      "signature", name, (unsigned long)splits[i]);
             CHECK_TRUE(sigMLen == sigSLen &&
@@ -194,26 +215,29 @@ static void check_mech(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
     if (rv != CKR_OK)
         return;
 
-    sigM[sigMLen / 2] ^= 0x01;
-    rv = verify_multi(session, mech, pub, 16, sigM, sigMLen);
-    snprintf(what, sizeof(what), "%s: C_VerifyFinal of a changed signature",
-             name);
-    CHECK_RV(rv, what, CKR_SIGNATURE_INVALID);
-    rv = funcList->C_VerifyFinal(session, sigM, sigMLen);
-    snprintf(what, sizeof(what), "%s: C_VerifyFinal ended the operation", name);
-    CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
-    sigM[sigMLen / 2] ^= 0x01;
+    if ((flags & SIGN_ONLY) == 0) {
+        sigM[sigMLen / 2] ^= 0x01;
+        rv = verify_multi(session, mech, pub, 16, sigM, sigMLen);
+        snprintf(what, sizeof(what), "%s: C_VerifyFinal of a changed "
+                 "signature", name);
+        CHECK_RV(rv, what, CKR_SIGNATURE_INVALID);
+        rv = funcList->C_VerifyFinal(session, sigM, sigMLen);
+        snprintf(what, sizeof(what), "%s: C_VerifyFinal ended the operation",
+                 name);
+        CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
+        sigM[sigMLen / 2] ^= 0x01;
 
-    rv = verify_multi(session, mech, pub, 16, sigM, sigMLen - 1);
-    snprintf(what, sizeof(what), "%s: C_VerifyFinal of a short signature",
-             name);
-    CHECK_RV(rv, what, CKR_SIGNATURE_LEN_RANGE);
-    rv = funcList->C_VerifyFinal(session, sigM, sigMLen);
-    snprintf(what, sizeof(what), "%s: short signature ended the operation",
-             name);
-    CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
+        rv = verify_multi(session, mech, pub, 16, sigM, sigMLen - 1);
+        snprintf(what, sizeof(what), "%s: C_VerifyFinal of a short signature",
+                 name);
+        CHECK_RV(rv, what, CKR_SIGNATURE_LEN_RANGE);
+        rv = funcList->C_VerifyFinal(session, sigM, sigMLen);
+        snprintf(what, sizeof(what), "%s: short signature ended the operation",
+                 name);
+        CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
+    }
 
-    /* A short buffer leaves the hash running for the retry. */
+    /* A short buffer leaves the operation running for the retry. */
     rv = funcList->C_SignInit(session, mech, priv);
     if (rv == CKR_OK)
         rv = funcList->C_SignUpdate(session, msg, MSG_LEN);
@@ -253,20 +277,27 @@ static void check_mech(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
         CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
     }
 
-    rv = funcList->C_VerifyInit(session, mech, pub);
-    if (rv == CKR_OK)
-        rv = funcList->C_VerifyUpdate(session, msg, MSG_LEN);
-    if (rv == CKR_OK) {
-        rv = funcList->C_Verify(session, msg, MSG_LEN, sigM, sigMLen);
-        snprintf(what, sizeof(what), "%s: C_Verify after C_VerifyUpdate",
-                 name);
-        CHECK_RV(rv, what, CKR_FUNCTION_FAILED);
-        rv = funcList->C_VerifyFinal(session, sigM, sigMLen);
-        snprintf(what, sizeof(what), "%s: C_Verify ended the operation", name);
-        CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
+    if ((flags & SIGN_ONLY) == 0) {
+        rv = funcList->C_VerifyInit(session, mech, pub);
+        if (rv == CKR_OK)
+            rv = funcList->C_VerifyUpdate(session, msg, MSG_LEN);
+        if (rv == CKR_OK) {
+            rv = funcList->C_Verify(session, msg, MSG_LEN, sigM, sigMLen);
+            snprintf(what, sizeof(what), "%s: C_Verify after C_VerifyUpdate",
+                     name);
+            CHECK_RV(rv, what, CKR_FUNCTION_FAILED);
+            rv = funcList->C_VerifyFinal(session, sigM, sigMLen);
+            snprintf(what, sizeof(what), "%s: C_Verify ended the operation",
+                     name);
+            CHECK_RV(rv, what, CKR_OPERATION_NOT_INITIALIZED);
+        }
     }
 }
 
+#endif
+
+#if !defined(NO_RSA) || defined(HAVE_ECC) || \
+    (defined(WOLFPKCS11_MLDSA) && !defined(NO_SHA256))
 /* The single-part-only raw mechanisms refuse the update calls. */
 static void check_raw(CK_SESSION_HANDLE session, CK_MECHANISM* mech,
                       CK_OBJECT_HANDLE priv, CK_OBJECT_HANDLE pub,
@@ -469,7 +500,8 @@ static void test_rsa(CK_SESSION_HANDLE session)
     XMEMSET(&mech, 0, sizeof(mech));
     for (i = 0; i < sizeof(pkcs) / sizeof(*pkcs); i++) {
         mech.mechanism = pkcs[i].mech;
-        check_mech(session, &mech, priv, pub, 1, pkcs[i].name);
+        check_mech(session, &mech, priv, pub, SIGN_DETERMINISTIC,
+                   pkcs[i].name);
     }
     first = mech;
     first.mechanism = pkcs[0].mech;
@@ -569,6 +601,114 @@ static void test_ecdsa(CK_SESSION_HANDLE session)
     }
     mech.mechanism = CKM_ECDSA;
     check_raw(session, &mech, priv, pub, "CKM_ECDSA");
+
+    funcList->C_DestroyObject(session, priv);
+    funcList->C_DestroyObject(session, pub);
+}
+#endif
+
+#ifdef WOLFPKCS11_MLDSA
+#ifdef NULL_ZERO_ALLOC
+static void* null_zero_malloc(size_t sz)
+{
+    return (sz == 0) ? NULL : malloc(sz);
+}
+#endif
+
+static void test_mldsa(CK_SESSION_HANDLE session)
+{
+    CK_RV rv;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
+    CK_ML_DSA_PARAMETER_SET_TYPE paramSet = CKP_ML_DSA_44;
+    CK_ATTRIBUTE pubTmpl[] = {
+        { CKA_VERIFY,        &ckTrue,   sizeof(ckTrue)   },
+        { CKA_PARAMETER_SET, &paramSet, sizeof(paramSet) },
+    };
+    CK_ATTRIBUTE privTmpl[] = {
+        { CKA_SIGN,    &ckTrue,  sizeof(ckTrue)  },
+        { CKA_PRIVATE, &ckFalse, sizeof(ckFalse) },
+    };
+    CK_MECHANISM mech = { CKM_ML_DSA_KEY_PAIR_GEN, NULL, 0 };
+    CK_SIGN_ADDITIONAL_CONTEXT signCtx;
+#ifndef NO_SHA256
+    CK_HASH_SIGN_ADDITIONAL_CONTEXT hashCtx;
+#endif
+    CK_BYTE ctx[] = "multi-part";
+    CK_BYTE sig[MAX_SIG_LEN];
+    CK_ULONG sigLen = sizeof(sig);
+#ifdef NULL_ZERO_ALLOC
+    wolfSSL_Malloc_cb mf;
+    wolfSSL_Free_cb ff;
+    wolfSSL_Realloc_cb rf;
+    int hooked = 0;
+#endif
+
+    printf("--- ML-DSA ---\n");
+    rv = funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
+                                     sizeof(pubTmpl) / sizeof(*pubTmpl),
+                                     privTmpl,
+                                     sizeof(privTmpl) / sizeof(*privTmpl),
+                                     &pub, &priv);
+    CHECK_RV(rv, "C_GenerateKeyPair(ML-DSA-44)", CKR_OK);
+    if (rv != CKR_OK)
+        return;
+
+    mech.mechanism = CKM_ML_DSA;
+    check_mech(session, &mech, priv, pub, SIGN_ONLY, "CKM_ML_DSA hedged");
+
+    /* C_VerifyUpdate refuses CKM_ML_DSA, as PKCS#11 3.2 requires. */
+    rv = funcList->C_VerifyInit(session, &mech, pub);
+    if (rv == CKR_OK)
+        rv = funcList->C_VerifyUpdate(session, msg, MSG_LEN);
+    CHECK_RV(rv, "CKM_ML_DSA: C_VerifyUpdate", CKR_MECHANISM_INVALID);
+
+    XMEMSET(&signCtx, 0, sizeof(signCtx));
+    signCtx.hedgeVariant = CKH_DETERMINISTIC_REQUIRED;
+    signCtx.pContext = ctx;
+    signCtx.ulContextLen = sizeof(ctx) - 1;
+    mech.pParameter = &signCtx;
+    mech.ulParameterLen = sizeof(signCtx);
+    check_mech(session, &mech, priv, pub, SIGN_DETERMINISTIC | SIGN_ONLY,
+               "CKM_ML_DSA deterministic");
+
+    rv = funcList->C_SignInit(session, &mech, priv);
+#ifdef NULL_ZERO_ALLOC
+    if (rv == CKR_OK) {
+        hooked = wolfSSL_GetAllocators(&mf, &ff, &rf) == 0 &&
+                 wolfSSL_SetAllocators(null_zero_malloc, ff, rf) == 0;
+        CHECK_TRUE(hooked, "install the zero-byte NULL allocator");
+    }
+#endif
+    if (rv == CKR_OK)
+        rv = funcList->C_SignUpdate(session, msg, 0);
+#ifdef NULL_ZERO_ALLOC
+    if (hooked) {
+        CHECK_TRUE(wolfSSL_SetAllocators(mf, ff, rf) == 0,
+                   "restore the allocators");
+    }
+#endif
+    CHECK_RV(rv, "CKM_ML_DSA: empty first part", CKR_OK);
+    if (rv == CKR_OK)
+        rv = funcList->C_SignUpdate(session, msg, MSG_LEN);
+    if (rv == CKR_OK)
+        rv = funcList->C_SignFinal(session, sig, &sigLen);
+    CHECK_RV(rv, "CKM_ML_DSA: sign after an empty first part", CKR_OK);
+    if (rv == CKR_OK) {
+        rv = verify_single(session, &mech, pub, MSG_LEN, sig, sigLen);
+        CHECK_RV(rv, "CKM_ML_DSA: empty first part signature verifies",
+                 CKR_OK);
+    }
+
+#ifndef NO_SHA256
+    XMEMSET(&hashCtx, 0, sizeof(hashCtx));
+    hashCtx.hedgeVariant = CKH_HEDGE_PREFERRED;
+    hashCtx.hash = CKM_SHA256;
+    mech.mechanism = CKM_HASH_ML_DSA;
+    mech.pParameter = &hashCtx;
+    mech.ulParameterLen = sizeof(hashCtx);
+    check_raw(session, &mech, priv, pub, "CKM_HASH_ML_DSA");
+#endif
 
     funcList->C_DestroyObject(session, priv);
     funcList->C_DestroyObject(session, pub);
@@ -883,6 +1023,9 @@ static int run_test(void)
 #endif
 #ifdef HAVE_ECC
     test_ecdsa(session);
+#endif
+#ifdef WOLFPKCS11_MLDSA
+    test_mldsa(session);
 #endif
 #if !defined(NO_AES) && defined(HAVE_AESECB)
     test_aes_ecb(session);
