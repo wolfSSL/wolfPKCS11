@@ -12056,6 +12056,49 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
     return rv;
 }
 
+/* Reject an unwrap template that gives a value of the key. The value comes
+ * from the wrapped key, which would replace the template's, and PKCS#11 says
+ * these attributes must not be given when a key is unwrapped: CKA_VALUE of any
+ * key, and an RSA private key's modulus, exponents, primes and CRT values.
+ * An EC private key's CKA_EC_PARAMS stays allowed: a bare ECPrivateKey may
+ * name no curve, and WP11_Ec_ParsePrivKey checks a curve named by both.
+ * PKCS#11 gives an EC private key no CKA_EC_POINT, but NSS sends an empty one
+ * on some private keys (see SetAttributeValue), so only a non-empty one is
+ * refused. */
+static CK_RV CheckUnwrapKeyAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
+                                 CK_KEY_TYPE keyType)
+{
+    int i;
+
+    /* The caller bounds the count to INT_MAX, so the int index walks the
+     * whole template. */
+    for (i = 0; i < (int)ulCount; i++) {
+        switch (pTemplate[i].type) {
+            case CKA_VALUE:
+                return CKR_TEMPLATE_INCONSISTENT;
+            case CKA_EC_POINT:
+                if (keyType == CKK_EC && pTemplate[i].ulValueLen != 0)
+                    return CKR_TEMPLATE_INCONSISTENT;
+                break;
+            case CKA_MODULUS:
+            case CKA_PUBLIC_EXPONENT:
+            case CKA_PRIVATE_EXPONENT:
+            case CKA_PRIME_1:
+            case CKA_PRIME_2:
+            case CKA_EXPONENT_1:
+            case CKA_EXPONENT_2:
+            case CKA_COEFFICIENT:
+                if (keyType == CKK_RSA)
+                    return CKR_TEMPLATE_INCONSISTENT;
+                break;
+            default:
+                break;
+        }
+    }
+
+    return CKR_OK;
+}
+
 /**
  * Unwrap an RSA or EC private key or an AES, HKDF or generic secret key with
  * AES key wrap (padded or not), AES-CBC-PAD, AES-ECB or RSA PKCS#1 v1.5, as
@@ -12089,8 +12132,12 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
  *          value.
  *          CKR_OK on success.
  *          CKR_TEMPLATE_INCONSISTENT when the template's key type cannot be
- *          unwrapped, the template gives a CKA_VALUE, or the template's
- *          CKA_EC_PARAMS names another curve than the wrapped EC key.
+ *          unwrapped, the template gives a value of the key (CKA_VALUE; an
+ *          RSA key's CKA_MODULUS, CKA_PUBLIC_EXPONENT, CKA_PRIVATE_EXPONENT,
+ *          CKA_PRIME_1, CKA_PRIME_2, CKA_EXPONENT_1, CKA_EXPONENT_2 or
+ *          CKA_COEFFICIENT; or an EC key's non-empty CKA_EC_POINT), or the
+ *          template's CKA_EC_PARAMS names another curve than the wrapped EC
+ *          key.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
  *          type of operation.
  *          CKR_FUNCTION_FAILED when the AES operation fails.
@@ -12217,10 +12264,10 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
     if (rv != CKR_OK)
         return CKR_TEMPLATE_INCONSISTENT;
 
-    /* The key value comes from the wrapped key, not the template. */
-    FindAttributeType(pTemplate, ulAttributeCount, CKA_VALUE, &attr);
-    if (attr != NULL)
-        return CKR_TEMPLATE_INCONSISTENT;
+    /* The key's value comes from the wrapped key, not the template. */
+    rv = CheckUnwrapKeyAttrs(pTemplate, ulAttributeCount, keyType);
+    if (rv != CKR_OK)
+        return rv;
 
     if (!CK_ULONG_FITS_WORD32(ulWrappedKeyLen))
         return CKR_WRAPPED_KEY_LEN_RANGE;
