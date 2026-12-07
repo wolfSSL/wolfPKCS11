@@ -13452,6 +13452,10 @@ int WP11_Session_UpdateData(WP11_Session *session, byte *data, word32 dataLen)
     byte* tmp;
     word32 cap;
 
+    /* Some allocators return NULL for a zero-byte request. */
+    if (dataLen == 0)
+        return 0;
+
     /* Guard the cumulative word32 sum against silent wrap that would lead to
      * a tiny allocation followed by an oversized XMEMCPY past it. */
     if (dataLen > (word32)0xFFFFFFFFu - session->dataSz)
@@ -21823,7 +21827,8 @@ int WP11_Mldsa_SigLen(WP11_Object* key)
 /**
 * ML-DSA sign data with private key.
 *
-* @param  data     [in]      Data to sign (message or hash).
+* @param  data     [in]      Data to sign (message or hash). May be NULL when
+*                            dataLen is 0.
 * @param  dataLen  [in]      Length of data in bytes.
 * @param  sig      [in]      Buffer to hold signature data.
 * @param  sigLen   [in,out]  On in, length of buffer.
@@ -21841,6 +21846,11 @@ int WP11_Mldsa_Sign(unsigned char* data, word32 dataLen, unsigned char* sig,
     WP11_Slot* slot = WP11_Session_GetSlot(session);
     WP11_MldsaParams* params = &session->params.mldsa;
     WC_RNG rng;
+    byte empty = 0;
+
+    /* wolfSSL before 5.9.4 rejects a NULL message, even when empty. */
+    if (data == NULL)
+        data = &empty;
 
     if (priv->lock != NULL)
         WP11_Lock_LockRO(priv->lock);
