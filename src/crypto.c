@@ -517,6 +517,14 @@ static CK_RV CheckTemplateAttr(CK_ATTRIBUTE* attr)
                 inner[i].type == CKA_COEFFICIENT ||
                 inner[i].type == CKA_SEED)
             return CKR_ATTRIBUTE_VALUE_INVALID;
+        /* C_UnwrapKey takes these from the wrapped key and refuses a template
+         * that gives them, so a key whose unwrap template held one could
+         * unwrap no RSA or EC key. An empty CKA_EC_POINT is allowed there. */
+        if (attr->type == CKA_UNWRAP_TEMPLATE &&
+                (inner[i].type == CKA_MODULUS ||
+                 inner[i].type == CKA_PUBLIC_EXPONENT ||
+                 (inner[i].type == CKA_EC_POINT && inner[i].ulValueLen != 0)))
+            return CKR_ATTRIBUTE_VALUE_INVALID;
         if (attr->type != CKA_WRAP_TEMPLATE &&
                 (inner[i].type == CKA_UNIQUE_ID ||
                  inner[i].type == CKA_LOCAL ||
@@ -10747,16 +10755,46 @@ CK_RV C_GenerateKey(CK_SESSION_HANDLE hSession,
 }
 
 
+/* Whether a template attribute gives a value of the key that comes from the
+ * key material: CKA_VALUE of any key, an EC key's CKA_EC_POINT, or an RSA
+ * key's CKA_MODULUS, CKA_PRIVATE_EXPONENT, CKA_PRIME_1, CKA_PRIME_2,
+ * CKA_EXPONENT_1, CKA_EXPONENT_2 or CKA_COEFFICIENT. Key pair generation
+ * computes these and C_UnwrapKey takes them from the wrapped key, so PKCS#11
+ * does not allow them in either template. PKCS#11 gives an EC private key no
+ * CKA_EC_POINT, but NSS sends an empty one on some private keys and
+ * SetAttributeValue ignores it, so an empty one is allowed on a private key.
+ * An RSA key's CKA_PUBLIC_EXPONENT is left to the caller: key pair generation
+ * takes it from the template, an unwrap does not. */
+static int IsKeyValueAttr(const CK_ATTRIBUTE* attr, CK_OBJECT_CLASS keyClass,
+                          CK_KEY_TYPE keyType)
+{
+    switch (attr->type) {
+        case CKA_VALUE:
+            return 1;
+        case CKA_EC_POINT:
+            return keyType == CKK_EC && (keyClass == CKO_PUBLIC_KEY ||
+                                         attr->ulValueLen != 0);
+        case CKA_MODULUS:
+        case CKA_PRIVATE_EXPONENT:
+        case CKA_PRIME_1:
+        case CKA_PRIME_2:
+        case CKA_EXPONENT_1:
+        case CKA_EXPONENT_2:
+        case CKA_COEFFICIENT:
+            return keyType == CKK_RSA;
+        default:
+            return 0;
+    }
+}
+
 /* Reject a key-pair template whose CKA_CLASS or CKA_KEY_TYPE, in any position,
  * disagrees with the class and type the mechanism implies.
  *
- * Also reject a template that gives a value the mechanism computes, which
- * PKCS#11 does not allow for key generation. The generated key replaces such a
- * value, and a private part given on the public template is left in the
- * public key object. No key pair mechanism takes a CKA_VALUE. PKCS#11 gives an
- * EC private key no CKA_EC_POINT, but NSS sends an empty one on some private
- * keys and SetAttributeValue ignores it, so only an empty one is allowed on
- * the private template. */
+ * Also reject a template that gives a value the mechanism computes (see
+ * IsKeyValueAttr), which PKCS#11 does not allow for key generation. The
+ * generated key replaces such a value, and a private part given on the public
+ * template is left in the public key object. No key pair mechanism takes a
+ * CKA_VALUE. */
 static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
                                CK_OBJECT_CLASS expectClass,
                                CK_KEY_TYPE expectType)
@@ -10783,24 +10821,9 @@ static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
                 if (*(CK_KEY_TYPE*)attr->pValue != expectType)
                     return CKR_TEMPLATE_INCONSISTENT;
                 break;
-            case CKA_VALUE:
-                return CKR_TEMPLATE_INCONSISTENT;
-            case CKA_EC_POINT:
-                if (expectType == CKK_EC && (expectClass == CKO_PUBLIC_KEY ||
-                        attr->ulValueLen != 0))
-                    return CKR_TEMPLATE_INCONSISTENT;
-                break;
-            case CKA_MODULUS:
-            case CKA_PRIVATE_EXPONENT:
-            case CKA_PRIME_1:
-            case CKA_PRIME_2:
-            case CKA_EXPONENT_1:
-            case CKA_EXPONENT_2:
-            case CKA_COEFFICIENT:
-                if (expectType == CKK_RSA)
-                    return CKR_TEMPLATE_INCONSISTENT;
-                break;
             default:
+                if (IsKeyValueAttr(attr, expectClass, expectType))
+                    return CKR_TEMPLATE_INCONSISTENT;
                 break;
         }
     }
@@ -12098,42 +12121,22 @@ CK_RV C_WrapKey(CK_SESSION_HANDLE hSession,
 
 /* Reject an unwrap template that gives a value of the key. The value comes
  * from the wrapped key, which would replace the template's, and PKCS#11 says
- * these attributes must not be given when a key is unwrapped: CKA_VALUE of any
- * key, and an RSA private key's modulus, exponents, primes and CRT values.
+ * these attributes must not be given when a key is unwrapped: those
+ * IsKeyValueAttr names, and an RSA private key's CKA_PUBLIC_EXPONENT.
  * An EC private key's CKA_EC_PARAMS stays allowed: a bare ECPrivateKey may
- * name no curve, and WP11_Ec_ParsePrivKey checks a curve named by both.
- * PKCS#11 gives an EC private key no CKA_EC_POINT, but NSS sends an empty one
- * on some private keys (see SetAttributeValue), so only a non-empty one is
- * refused. */
+ * name no curve, and WP11_Ec_ParsePrivKey checks a curve named by both. */
 static CK_RV CheckUnwrapKeyAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
-                                 CK_KEY_TYPE keyType)
+                                 CK_OBJECT_CLASS keyClass, CK_KEY_TYPE keyType)
 {
     int i;
 
     /* The caller bounds the count to INT_MAX, so the int index walks the
      * whole template. */
     for (i = 0; i < (int)ulCount; i++) {
-        switch (pTemplate[i].type) {
-            case CKA_VALUE:
-                return CKR_TEMPLATE_INCONSISTENT;
-            case CKA_EC_POINT:
-                if (keyType == CKK_EC && pTemplate[i].ulValueLen != 0)
-                    return CKR_TEMPLATE_INCONSISTENT;
-                break;
-            case CKA_MODULUS:
-            case CKA_PUBLIC_EXPONENT:
-            case CKA_PRIVATE_EXPONENT:
-            case CKA_PRIME_1:
-            case CKA_PRIME_2:
-            case CKA_EXPONENT_1:
-            case CKA_EXPONENT_2:
-            case CKA_COEFFICIENT:
-                if (keyType == CKK_RSA)
-                    return CKR_TEMPLATE_INCONSISTENT;
-                break;
-            default:
-                break;
-        }
+        if (IsKeyValueAttr(&pTemplate[i], keyClass, keyType) ||
+                (keyType == CKK_RSA &&
+                 pTemplate[i].type == CKA_PUBLIC_EXPONENT))
+            return CKR_TEMPLATE_INCONSISTENT;
     }
 
     return CKR_OK;
@@ -12305,7 +12308,7 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
         return CKR_TEMPLATE_INCONSISTENT;
 
     /* The key's value comes from the wrapped key, not the template. */
-    rv = CheckUnwrapKeyAttrs(pTemplate, ulAttributeCount, keyType);
+    rv = CheckUnwrapKeyAttrs(pTemplate, ulAttributeCount, keyClass, keyType);
     if (rv != CKR_OK)
         return rv;
 
