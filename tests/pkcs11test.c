@@ -6387,14 +6387,49 @@ static CK_RV test_private_key_secure_defaults(void* args)
 
 #if (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)) || defined(HAVE_ECC) || \
     !defined(NO_DH)
+/* Count the objects of a key type that the session can find. */
+static CK_RV count_key_objects(CK_SESSION_HANDLE session, CK_KEY_TYPE keyType,
+                               CK_ULONG* count)
+{
+    CK_RV ret;
+    CK_RV finalRet;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_KEY_TYPE, &keyType, sizeof(keyType) },
+    };
+    CK_OBJECT_HANDLE objs[16];
+    CK_ULONG found = 0;
+
+    *count = 0;
+    ret = funcList->C_FindObjectsInit(session, tmpl,
+                                      sizeof(tmpl) / sizeof(*tmpl));
+    CHECK_CKR(ret, "Count key objects find init");
+    if (ret != CKR_OK)
+        return ret;
+    do {
+        ret = funcList->C_FindObjects(session, objs,
+                                      sizeof(objs) / sizeof(*objs), &found);
+        CHECK_CKR(ret, "Count key objects find");
+        if (ret == CKR_OK)
+            *count += found;
+    } while (ret == CKR_OK && found > 0);
+    finalRet = funcList->C_FindObjectsFinal(session);
+    CHECK_CKR(finalRet, "Count key objects find final");
+    if (ret == CKR_OK)
+        ret = finalRet;
+
+    return ret;
+}
+
 /* Generate a key pair with each extra attribute in turn added to the end of
  * the public template, then of the private template. The extra attributes are
  * values the mechanism computes, so each call must fail with
- * CKR_TEMPLATE_INCONSISTENT and make no key. Each template has a free entry
- * after its counted ones for the extra attribute. The templates without an
- * extra attribute must then make a key pair. */
+ * CKR_TEMPLATE_INCONSISTENT and leave the number of keys of the type
+ * unchanged. Each template has a free entry after its counted ones for the
+ * extra attribute. The templates without an extra attribute must then make a
+ * key pair. */
 static CK_RV gen_key_pair_computed_test(CK_SESSION_HANDLE session,
                                         CK_MECHANISM_TYPE mechType,
+                                        CK_KEY_TYPE keyType,
                                         CK_ATTRIBUTE* pubTmpl, CK_ULONG pubCnt,
                                         CK_ATTRIBUTE* privTmpl,
                                         CK_ULONG privCnt,
@@ -6403,10 +6438,12 @@ static CK_RV gen_key_pair_computed_test(CK_SESSION_HANDLE session,
                                         CK_ATTRIBUTE* privExtra,
                                         int privExtraCnt)
 {
-    CK_RV ret = CKR_OK;
+    CK_RV ret;
     CK_MECHANISM mech;
     CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_ULONG keysBefore = 0;
+    CK_ULONG keysAfter = 0;
     char msg[96];
     int i;
 
@@ -6414,6 +6451,7 @@ static CK_RV gen_key_pair_computed_test(CK_SESSION_HANDLE session,
     mech.ulParameterLen = 0;
     mech.pParameter     = NULL;
 
+    ret = count_key_objects(session, keyType, &keysBefore);
     for (i = 0; ret == CKR_OK && i < pubExtraCnt + privExtraCnt; i++) {
         CK_ULONG pubUsed = pubCnt;
         CK_ULONG privUsed = privCnt;
@@ -6435,10 +6473,10 @@ static CK_RV gen_key_pair_computed_test(CK_SESSION_HANDLE session,
         ret = funcList->C_GenerateKeyPair(session, &mech, pubTmpl, pubUsed,
                                           privTmpl, privUsed, &pub, &priv);
         CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT, msg);
-        if (ret == CKR_OK) {
-            CHECK_COND(pub == CK_INVALID_HANDLE &&
-                       priv == CK_INVALID_HANDLE, ret, msg);
-        }
+        if (ret == CKR_OK)
+            ret = count_key_objects(session, keyType, &keysAfter);
+        if (ret == CKR_OK)
+            CHECK_COND(keysAfter == keysBefore, ret, msg);
     }
     if (ret == CKR_OK) {
         ret = funcList->C_GenerateKeyPair(session, &mech, pubTmpl, pubCnt,
@@ -9769,7 +9807,7 @@ static CK_RV test_rsa_gen_keys_computed(void* args)
     };
 
     return gen_key_pair_computed_test(session, CKM_RSA_PKCS_KEY_PAIR_GEN,
-        pubKeyTmpl, pubTmplCnt, privKeyTmpl, privTmplCnt, pubExtra,
+        CKK_RSA, pubKeyTmpl, pubTmplCnt, privKeyTmpl, privTmplCnt, pubExtra,
         (int)(sizeof(pubExtra) / sizeof(*pubExtra)), privExtra,
         (int)(sizeof(privExtra) / sizeof(*privExtra)));
 }
@@ -10825,18 +10863,26 @@ static CK_RV test_ecc_gen_keys_token(void* args)
 }
 
 /* EC key pair generation computes the public point and the private value, so
- * neither template may give them. */
+ * neither template may give them. NSS sends an empty CKA_EC_POINT on some
+ * private keys, so that one is still allowed. */
 static CK_RV test_ecc_gen_keys_computed(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    CK_MECHANISM mech = { CKM_EC_KEY_PAIR_GEN, NULL, 0 };
+    CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
     CK_ATTRIBUTE pubKeyTmpl[] = {
         { CKA_EC_PARAMS,   ecc_p256_params,  sizeof(ecc_p256_params)  },
         { CKA_VERIFY,      &ckTrue,          sizeof(ckTrue)           },
         { 0,               NULL,             0                        },
     };
     CK_ULONG pubTmplCnt = sizeof(pubKeyTmpl) / sizeof(*pubKeyTmpl) - 1;
+    /* The private key's curve comes from the public template, but giving it
+     * here too lets the private key take a point or value. */
     CK_ATTRIBUTE privKeyTmpl[] = {
         { CKA_SIGN,        &ckTrue,          sizeof(ckTrue)           },
+        { CKA_EC_PARAMS,   ecc_p256_params,  sizeof(ecc_p256_params)  },
         { 0,               NULL,             0                        },
     };
     CK_ULONG privTmplCnt = sizeof(privKeyTmpl) / sizeof(*privKeyTmpl) - 1;
@@ -10846,12 +10892,32 @@ static CK_RV test_ecc_gen_keys_computed(void* args)
     };
     CK_ATTRIBUTE privExtra[] = {
         { CKA_VALUE,       ecc_p256_priv,    sizeof(ecc_p256_priv)    },
+        { CKA_EC_POINT,    ecc_p256_pub,     sizeof(ecc_p256_pub)     },
     };
+    CK_ATTRIBUTE privEmptyPointTmpl[] = {
+        { CKA_SIGN,        &ckTrue,          sizeof(ckTrue)           },
+        { CKA_EC_POINT,    ecc_p256_pub,     0                        },
+    };
+    CK_ULONG privEmptyPointTmplCnt =
+        sizeof(privEmptyPointTmpl) / sizeof(*privEmptyPointTmpl);
 
-    return gen_key_pair_computed_test(session, CKM_EC_KEY_PAIR_GEN,
+    ret = gen_key_pair_computed_test(session, CKM_EC_KEY_PAIR_GEN, CKK_EC,
         pubKeyTmpl, pubTmplCnt, privKeyTmpl, privTmplCnt, pubExtra,
         (int)(sizeof(pubExtra) / sizeof(*pubExtra)), privExtra,
         (int)(sizeof(privExtra) / sizeof(*privExtra)));
+    if (ret == CKR_OK) {
+        ret = funcList->C_GenerateKeyPair(session, &mech, pubKeyTmpl,
+                                          pubTmplCnt, privEmptyPointTmpl,
+                                          privEmptyPointTmplCnt, &pub, &priv);
+        CHECK_CKR(ret, "Generate EC Key Pair with an empty private EC point");
+    }
+
+    if (pub != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, pub);
+    if (priv != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, priv);
+
+    return ret;
 }
 
 static CK_RV test_ecc_token_keys_ecdsa(void* args)
@@ -11298,7 +11364,7 @@ static CK_RV test_dh_gen_keys_computed(void* args)
         { CKA_VALUE,       dh_2048_priv,     sizeof(dh_2048_priv)     },
     };
 
-    return gen_key_pair_computed_test(session, CKM_DH_PKCS_KEY_PAIR_GEN,
+    return gen_key_pair_computed_test(session, CKM_DH_PKCS_KEY_PAIR_GEN, CKK_DH,
         pubKeyTmpl, pubTmplCnt, privKeyTmpl, privTmplCnt, pubExtra,
         (int)(sizeof(pubExtra) / sizeof(*pubExtra)), privExtra,
         (int)(sizeof(privExtra) / sizeof(*privExtra)));

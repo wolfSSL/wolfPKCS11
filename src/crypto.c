@@ -10755,8 +10755,8 @@ CK_RV C_GenerateKey(CK_SESSION_HANDLE hSession,
  * value, and a private part given on the public template is left in the
  * public key object. No key pair mechanism takes a CKA_VALUE. PKCS#11 gives an
  * EC private key no CKA_EC_POINT, but NSS sends an empty one on some private
- * keys (see SetAttributeValue), so it is refused on the public template
- * only. */
+ * keys and SetAttributeValue ignores it, so only an empty one is allowed on
+ * the private template. */
 static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
                                CK_OBJECT_CLASS expectClass,
                                CK_KEY_TYPE expectType)
@@ -10786,7 +10786,8 @@ static CK_RV CheckGenPairAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
             case CKA_VALUE:
                 return CKR_TEMPLATE_INCONSISTENT;
             case CKA_EC_POINT:
-                if (expectType == CKK_EC && expectClass == CKO_PUBLIC_KEY)
+                if (expectType == CKK_EC && (expectClass == CKO_PUBLIC_KEY ||
+                        attr->ulValueLen != 0))
                     return CKR_TEMPLATE_INCONSISTENT;
                 break;
             case CKA_MODULUS:
@@ -11076,9 +11077,10 @@ static CK_RV MlKeyPairGenCheck(CK_ATTRIBUTE_PTR pPublicKeyTemplate,
  *          data type.
  *          CKR_TEMPLATE_INCONSISTENT when a template names a class or key
  *          type other than the generated key's, or gives a value the
- *          mechanism computes: CKA_VALUE, an EC public key's CKA_EC_POINT,
- *          or an RSA key's CKA_MODULUS, CKA_PRIVATE_EXPONENT, CKA_PRIME_1,
- *          CKA_PRIME_2, CKA_EXPONENT_1, CKA_EXPONENT_2 or CKA_COEFFICIENT.
+ *          mechanism computes: CKA_VALUE, an EC key's CKA_EC_POINT (other
+ *          than an empty one on the private key), or an RSA key's
+ *          CKA_MODULUS, CKA_PRIVATE_EXPONENT, CKA_PRIME_1, CKA_PRIME_2,
+ *          CKA_EXPONENT_1, CKA_EXPONENT_2 or CKA_COEFFICIENT.
  *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
  *          CKR_FUNCTION_FAILED when setting an attribute fails.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
