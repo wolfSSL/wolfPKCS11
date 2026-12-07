@@ -678,6 +678,92 @@ cleanup:
     destroy_obj(session, &key);
     return result;
 }
+
+/* Count the objects the session can find. */
+static CK_RV count_objects(CK_SESSION_HANDLE session, CK_ULONG* count)
+{
+    CK_RV rv;
+    CK_RV finalRv;
+    CK_OBJECT_HANDLE objs[8];
+    CK_ULONG found = 0;
+
+    *count = 0;
+    rv = funcList->C_FindObjectsInit(session, NULL, 0);
+    if (rv != CKR_OK)
+        return rv;
+    do {
+        rv = funcList->C_FindObjects(session, objs,
+            sizeof(objs) / sizeof(objs[0]), &found);
+        if (rv == CKR_OK)
+            *count += found;
+    } while (rv == CKR_OK && found > 0);
+    finalRv = funcList->C_FindObjectsFinal(session);
+    if (rv == CKR_OK)
+        rv = finalRv;
+    return rv;
+}
+
+/* The public point comes from the wrapped key, so an unwrap template that
+ * gives one is refused and no key is made, even when it is the key's point.
+ * NSS sends an empty CKA_EC_POINT on some private keys, which is still
+ * taken. */
+static int template_point_test(CK_SESSION_HANDLE session,
+    CK_OBJECT_HANDLE wrapKey)
+{
+    int result = 0;
+    CK_RV rv;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    unsigned char plain[160];
+    CK_ULONG plainLen;
+    CK_ULONG before = 0;
+    CK_ULONG after = 0;
+    /* The last entry is the point under test. */
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,     &privKeyClass,   sizeof(privKeyClass)    },
+        { CKA_KEY_TYPE,  &ecKeyType,      sizeof(ecKeyType)       },
+        { CKA_TOKEN,     &ckFalse,        sizeof(ckFalse)         },
+        { CKA_EC_PARAMS, ecc_p256_params, sizeof(ecc_p256_params) },
+        { CKA_EC_POINT,  ecc_p256_pub,    sizeof(ecc_p256_pub)    },
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(tmpl[0]);
+
+    plainLen = build_p256_pkcs8(plain, ecc_p256_priv, ecc_p256_point, NULL,
+        0);
+    rv = count_objects(session, &before);
+    CHECK_CKR(rv, "Count objects before unwrap", CKR_OK);
+
+    rv = unwrap_plain(session, wrapKey, plain, plainLen, tmpl, tmplCnt,
+        &key);
+    CHECK_CKR(rv, "Unwrap with a DER CKA_EC_POINT in the template",
+        CKR_TEMPLATE_INCONSISTENT);
+    CHECK_COND(key == CK_INVALID_HANDLE,
+        "No key for a DER CKA_EC_POINT in the template");
+
+    tmpl[tmplCnt - 1].pValue = ecc_p256_point;
+    tmpl[tmplCnt - 1].ulValueLen = sizeof(ecc_p256_point);
+    rv = unwrap_plain(session, wrapKey, plain, plainLen, tmpl, tmplCnt,
+        &key);
+    CHECK_CKR(rv, "Unwrap with a raw CKA_EC_POINT in the template",
+        CKR_TEMPLATE_INCONSISTENT);
+    CHECK_COND(key == CK_INVALID_HANDLE,
+        "No key for a raw CKA_EC_POINT in the template");
+
+    rv = count_objects(session, &after);
+    CHECK_CKR(rv, "Count objects after unwrap", CKR_OK);
+    CHECK_COND(after == before, "Refused EC private key unwraps made no "
+        "object");
+
+    tmpl[tmplCnt - 1].pValue = NULL;
+    tmpl[tmplCnt - 1].ulValueLen = 0;
+    rv = unwrap_plain(session, wrapKey, plain, plainLen, tmpl, tmplCnt,
+        &key);
+    CHECK_CKR(rv, "Unwrap with an empty CKA_EC_POINT in the template",
+        CKR_OK);
+
+cleanup:
+    destroy_obj(session, &key);
+    return result;
+}
 #endif /* TEST_EC_WRAP */
 
 #ifdef TEST_EC_CURVES
@@ -861,6 +947,10 @@ static int ec_private_key_import_test(void)
         CKR_WRAPPED_KEY_INVALID);
 
     if (bad_pkcs8_test(session, wrapKey) != 0) {
+        result = -1;
+        goto cleanup;
+    }
+    if (template_point_test(session, wrapKey) != 0) {
         result = -1;
         goto cleanup;
     }
