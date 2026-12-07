@@ -6386,7 +6386,9 @@ static CK_RV test_private_key_secure_defaults(void* args)
 #endif
 
 #if (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)) || defined(HAVE_ECC) || \
-    !defined(NO_DH)
+    !defined(NO_DH) || \
+    (!defined(NO_RSA) && !defined(NO_AES) && defined(HAVE_AES_CBC) && \
+     !defined(WOLFPKCS11_NO_STORE) && defined(OPENSSL_EXTRA))
 /* Count the objects of a key type that the session can find. */
 static CK_RV count_key_objects(CK_SESSION_HANDLE session, CK_KEY_TYPE keyType,
                                CK_ULONG* count)
@@ -6419,7 +6421,10 @@ static CK_RV count_key_objects(CK_SESSION_HANDLE session, CK_KEY_TYPE keyType,
 
     return ret;
 }
+#endif
 
+#if (!defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)) || defined(HAVE_ECC) || \
+    !defined(NO_DH)
 /* Generate a key pair with each extra attribute in turn added to the end of
  * the public template, then of the private template. The extra attributes are
  * values the mechanism computes, so each call must fail with
@@ -8041,31 +8046,6 @@ static CK_RV test_rsa_wrap_unwrap_key(void* args)
 #if !defined(NO_RSA) && !defined(NO_AES) && defined(HAVE_AES_CBC) && \
     !defined(WOLFPKCS11_NO_STORE) && \
     (defined(WOLFSSL_KEY_GEN) || defined(OPENSSL_EXTRA))
-/* Count the objects the session can find. */
-static CK_RV count_objects(CK_SESSION_HANDLE session, CK_ULONG* count)
-{
-    CK_RV ret;
-    CK_RV finalRet;
-    CK_OBJECT_HANDLE objs[8];
-    CK_ULONG found = 0;
-
-    *count = 0;
-    ret = funcList->C_FindObjectsInit(session, NULL, 0);
-    if (ret != CKR_OK)
-        return ret;
-    do {
-        ret = funcList->C_FindObjects(session, objs,
-                                      sizeof(objs) / sizeof(*objs), &found);
-        if (ret == CKR_OK)
-            *count += found;
-    } while (ret == CKR_OK && found > 0);
-    finalRet = funcList->C_FindObjectsFinal(session);
-    if (ret == CKR_OK)
-        ret = finalRet;
-
-    return ret;
-}
-
 /* An RSA private key's components come from the wrapped key, so an unwrap
  * template that gives one is refused and no key is made, even when its value
  * matches the wrapped key's. */
@@ -8114,10 +8094,8 @@ static CK_RV test_rsa_unwrap_key_components(void* args)
                                   wrappedKey, &wrappedKeyLen);
         CHECK_CKR(ret, "Wrap RSA private key with AES-CBC-PAD");
     }
-    if (ret == CKR_OK) {
-        ret = count_objects(session, &before);
-        CHECK_CKR(ret, "Count objects before unwrap");
-    }
+    if (ret == CKR_OK)
+        ret = count_key_objects(session, CKK_RSA, &before);
 
     for (i = 0; ret == CKR_OK && i < compCnt; i++) {
         tmpl[tmplCnt - 1] = components[i];
@@ -8132,10 +8110,8 @@ static CK_RV test_rsa_unwrap_key_components(void* args)
         }
     }
 
-    if (ret == CKR_OK) {
-        ret = count_objects(session, &after);
-        CHECK_CKR(ret, "Count objects after unwrap");
-    }
+    if (ret == CKR_OK)
+        ret = count_key_objects(session, CKK_RSA, &after);
     if (ret == CKR_OK) {
         CHECK_COND(after == before, ret,
                    "Refused RSA private key unwraps made no object");
