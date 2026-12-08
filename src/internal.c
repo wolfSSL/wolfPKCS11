@@ -4490,8 +4490,11 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
 
                     /* Determine if this is a private or public key and get DER
                      * size */
-                    if (src->objClass == CKO_PRIVATE_KEY)
+                    if (src->objClass == CKO_PRIVATE_KEY) {
+                        PRIVATE_KEY_UNLOCK();
                         derSz = wc_EccKeyDerSize(src->data.ecKey, 0);
+                        PRIVATE_KEY_LOCK();
+                    }
                     else
                         derSz = wc_EccPublicKeyDerSize(src->data.ecKey, 1);
 
@@ -4509,8 +4512,10 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                     if (ret == 0) {
                         /* Encode the source key to DER with retry logic */
                         if (src->objClass == CKO_PRIVATE_KEY) {
+                            PRIVATE_KEY_UNLOCK();
                             ret = wc_EccPrivateKeyToDer(src->data.ecKey,
                                 derBuf, derSz);
+                            PRIVATE_KEY_LOCK();
                         }
                         else {
                             ret = wc_EccPublicKeyToDer(src->data.ecKey, derBuf,
@@ -4583,8 +4588,10 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                     /* Export raw key from source */
                     if (ret == 0) {
                         if (src->objClass == CKO_PRIVATE_KEY) {
+                            PRIVATE_KEY_UNLOCK();
                             ret = wc_MlDsaKey_ExportPrivRaw(src->data.mldsaKey,
                                 buf, &bufSz);
+                            PRIVATE_KEY_LOCK();
                         }
                         else {
                             ret = wc_MlDsaKey_ExportPubRaw(src->data.mldsaKey,
@@ -4648,8 +4655,10 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                     /* Encode source key */
                     if (ret == 0) {
                         if (src->objClass == CKO_PRIVATE_KEY) {
+                            PRIVATE_KEY_UNLOCK();
                             ret = wc_MlKemKey_EncodePrivateKey(
                                 src->data.mlKemKey, buf, bufSz);
+                            PRIVATE_KEY_LOCK();
                         }
                         else {
                             ret = wc_MlKemKey_EncodePublicKey(
@@ -6206,7 +6215,9 @@ static int wp11_Object_Encode_EccKey(WP11_Object* object)
 #endif
     if (object->objClass == CKO_PRIVATE_KEY) {
         /* Get length of encoded private key. */
+        PRIVATE_KEY_UNLOCK();
         ret = wc_EccKeyDerSize(object->data.ecKey, 0);
+        PRIVATE_KEY_LOCK();
         if (ret >= 0) {
             object->keyDataLen = ret + AES_BLOCK_SIZE;
             ret = 0;
@@ -6241,8 +6252,10 @@ static int wp11_Object_Encode_EccKey(WP11_Object* object)
 #endif
     if (ret == 0 && object->objClass == CKO_PRIVATE_KEY) {
         /* Encode private key. */
+        PRIVATE_KEY_UNLOCK();
         ret = wc_EccPrivateKeyToDer(object->data.ecKey, object->keyData,
                                                             object->keyDataLen);
+        PRIVATE_KEY_LOCK();
         if (ret >= 0) {
             ret = wp11_Object_EncryptKeyData(object, object->keyData,
                                              object->keyData, ret);
@@ -6489,7 +6502,9 @@ static int wp11_Object_Encode_MldsaKey(WP11_Object* object)
 
     if (object->objClass == CKO_PRIVATE_KEY) {
         /* Get length of encoded private key. */
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlDsaKey_PrivateKeyToDer(object->data.mldsaKey, NULL, 0);
+        PRIVATE_KEY_LOCK();
         if (ret >= 0) {
             object->keyDataLen = ret + AES_BLOCK_SIZE;
             ret = 0;
@@ -6514,9 +6529,11 @@ static int wp11_Object_Encode_MldsaKey(WP11_Object* object)
 
     if (ret == 0 && object->objClass == CKO_PRIVATE_KEY) {
         /* Encode private key. */
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlDsaKey_PrivateKeyToDer(object->data.mldsaKey,
                                           object->keyData,
                                           object->keyDataLen);
+        PRIVATE_KEY_LOCK();
         if (ret >= 0) {
             ret = wp11_Object_EncryptKeyData(object, object->keyData,
                                              object->keyData, ret);
@@ -7096,8 +7113,10 @@ static int wp11_Object_Encode_MlKemKey(WP11_Object* object)
     }
 
     if (ret == 0 && object->objClass == CKO_PRIVATE_KEY) {
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlKemKey_EncodePrivateKey(object->data.mlKemKey,
                                            object->keyData, keyLen);
+        PRIVATE_KEY_LOCK();
         if (ret == 0) {
             ret = wp11_Object_EncryptKeyData(object, object->keyData,
                                              object->keyData, keyLen);
@@ -10715,6 +10734,7 @@ static int HashPIN(char* pin, int pinLen, byte* seed, int seedLen, byte* hash,
                    int hashLen, WP11_Slot* slot)
 {
 #ifdef WOLFPKCS11_PBKDF2
+    int ret;
     int devId;
 
     /* A provider whose regular key operations use a crypto device may keep
@@ -10736,12 +10756,19 @@ static int HashPIN(char* pin, int pinLen, byte* seed, int seedLen, byte* hash,
          */
         byte emptyPin[HMAC_FIPS_MIN_KEY];
         XMEMSET(emptyPin, 0, sizeof(emptyPin));
-        return wc_PBKDF2_ex(hash, emptyPin, sizeof(emptyPin), seed, seedLen,
+        PRIVATE_KEY_UNLOCK();
+        ret = wc_PBKDF2_ex(hash, emptyPin, sizeof(emptyPin), seed, seedLen,
             PBKDF2_ITERATIONS, hashLen, WC_SHA256, NULL, devId);
+        PRIVATE_KEY_LOCK();
+        return ret;
     }
 #endif
-    return wc_PBKDF2_ex(hash, (byte*)pin, pinLen, seed, seedLen,
+    /* FIPS: PBKDF2 output needs private key read enabled. */
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_PBKDF2_ex(hash, (byte*)pin, pinLen, seed, seedLen,
         PBKDF2_ITERATIONS, hashLen, WC_SHA256, NULL, devId);
+    PRIVATE_KEY_LOCK();
+    return ret;
 #elif defined(HAVE_SCRYPT)
     /* Convert PIN into secret using scrypt algorithm. */
     (void)slot;
@@ -16858,8 +16885,10 @@ int WP11_Object_SetMldsaKey(WP11_Object* object, unsigned char** data,
                     }
                 }
                 if (ret == 0) {
+                    PRIVATE_KEY_UNLOCK();
                     ret = wc_MlDsaKey_ExportPrivRaw(key, expandedKey,
                                                     &expandedKeyLen);
+                    PRIVATE_KEY_LOCK();
                     if (ret == 0) {
                         if (WP11_ConstantCompare(expandedKey, data[2],
                                                     (int)expandedKeyLen) != 1) {
@@ -17025,8 +17054,10 @@ int WP11_Object_SetMlKemKey(WP11_Object* object, unsigned char** data,
                     ret = MEMORY_E;
             }
             if (ret == 0) {
+                PRIVATE_KEY_UNLOCK();
                 ret = wc_MlKemKey_EncodePrivateKey(key, expandedKey,
                                                    expandedKeyLen);
+                PRIVATE_KEY_LOCK();
             }
             if (ret == 0) {
                 if (WP11_ConstantCompare(expandedKey, data[2],
@@ -18088,7 +18119,9 @@ static int GetMldsaPrivateKey(wc_MlDsaKey* key, byte* data, CK_ULONG* len)
     else if (*len < dataLen)
         ret = BUFFER_E;
     else {
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlDsaKey_ExportPrivRaw(key, data, &dataLen);
+        PRIVATE_KEY_LOCK();
         if (ret == 0)
             *len = dataLen;
     }
@@ -18285,7 +18318,9 @@ static int GetMlKemPrivateKey(MlKemKey* key, byte* data, CK_ULONG* len)
     else if (*len < dataLen)
         ret = BUFFER_E;
     else {
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlKemKey_EncodePrivateKey(key, data, dataLen);
+        PRIVATE_KEY_LOCK();
         if (ret == 0)
             *len = dataLen;
     }
@@ -21191,10 +21226,12 @@ int WP11_Ec_SerializeKeyPTPKC8(WP11_Object* object, byte* output,
     if (ret == 0 && mp_iszero(WP11_EC_PRIV(key)))
         ret = NOT_AVAILABLE_E;
     if (ret == 0) {
+        PRIVATE_KEY_UNLOCK();
         if (key->type == ECC_PRIVATEKEY)
             ret = wc_EccKeyToPKCS8(key, output, poutsz);
         else
             ret = wc_EccPrivateKeyToPKCS8(key, output, poutsz);
+        PRIVATE_KEY_LOCK();
         if (ret == LENGTH_ONLY_E || ret > 0)
             ret = 0;
     }
@@ -22584,8 +22621,10 @@ int WP11_MlKem_Decapsulate(WP11_Object* priv, unsigned char** sharedSecret,
             ret = MEMORY_E;
     }
     if (ret == 0) {
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlKemKey_Decapsulate(mlKemKey, *sharedSecret, pCiphertext,
                                       (word32)ulCiphertextLen);
+        PRIVATE_KEY_LOCK();
     }
 
     if (ret != 0 && *sharedSecret != NULL) {
@@ -25609,8 +25648,13 @@ int WP11_PBKDF2(byte* output, const byte* passwd, int pLen,
     const byte* salt, int sLen, int iterations, int kLen, int hashType,
     WP11_Session* session)
 {
-    return wc_PBKDF2_ex(output, passwd, pLen, salt, sLen, iterations, kLen,
+    int ret;
+
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_PBKDF2_ex(output, passwd, pLen, salt, sLen, iterations, kLen,
         hashType, NULL, session->devId);
+    PRIVATE_KEY_LOCK();
+    return ret;
 }
 #endif
 
