@@ -22641,15 +22641,19 @@ int WP11_Tls12_Master_Key_Derive(CK_SSL3_RANDOM_DATA* random,
         return BAD_FUNC_ARG;
     }
 
-    /* Reject CK_ULONG additions that wrap or that wouldn't fit word32 when
-     * later passed to wc_PRF_TLS. TLS 1.2 random length is fixed at 32 bytes
-     * per RFC 5246, but the PKCS#11 API accepts arbitrary CK_ULONG lengths
-     * from the caller, so guard explicitly. */
-    if (clientLen > (CK_ULONG)0xFFFFFFFF - serverLen) {
+    /* TLS 1.2 random length is fixed at 32 bytes per RFC 5246, but the
+     * PKCS#11 API accepts arbitrary CK_ULONG lengths from the caller. Each
+     * length must fit word32 before the sum is checked: on LP64 a larger
+     * serverLen wraps the subtraction below and the sum with it, allocating
+     * a seed shorter than the copies into it. The sum must fit word32 too, as
+     * wc_PRF_TLS takes it as one. */
+    if ((CK_ULONG)(word32)clientLen != clientLen ||
+            (CK_ULONG)(word32)serverLen != serverLen ||
+            clientLen > (CK_ULONG)0xFFFFFFFF - serverLen) {
         return CKR_MECHANISM_PARAM_INVALID;
     }
     ulSeedLen = clientLen + serverLen;
-    if (ulSeedLen == 0 || ulSeedLen > (CK_ULONG)0xFFFFFFFF) {
+    if (ulSeedLen == 0) {
         return CKR_MECHANISM_PARAM_INVALID;
     }
     pSeed = (byte*)XMALLOC(ulSeedLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
