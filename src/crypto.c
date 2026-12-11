@@ -13458,7 +13458,11 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
                                                derivedKey, keyLen, CK_TRUE,
                                                obj);
 
-            if (ret != 0)
+            /* Parameter checks report a CK_RV, the derive a wolfCrypt
+             * error. */
+            if (ret > 0)
+                rv = (CK_RV)ret;
+            else if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
 #ifndef WOLFPKCS11_LEGACY_DERIVE_NO_INHERIT
             tlsMaster = 1;
