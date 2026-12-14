@@ -5215,6 +5215,7 @@ static CK_RV pqc_attrs_logged_out(CK_SESSION_HANDLE session,
     CK_BYTE value[64];
     CK_ATTRIBUTE setAttr = { CKA_PARAMETER_SET, &gotSet, sizeof(gotSet) };
     CK_ATTRIBUTE valueAttr = { CKA_VALUE, value, sizeof(value) };
+    CK_ATTRIBUTE seedAttr = { CKA_SEED, NULL, 0 };
     CK_ATTRIBUTE pubTmpl[] = {
         { CKA_PARAMETER_SET, &paramSet, sizeof(paramSet) },
         { CKA_TOKEN,         &ckTrue,   sizeof(ckTrue)   },
@@ -5248,6 +5249,12 @@ static CK_RV pqc_attrs_logged_out(CK_SESSION_HANDLE session,
                                                     1);
                 CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_SENSITIVE,
                                "Private key parameter set after logout");
+            }
+            if (ret == CKR_OK) {
+                ret = funcList->C_GetAttributeValue(session, priv, &seedAttr,
+                                                    1);
+                CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_SENSITIVE,
+                               "Private key seed after logout");
             }
             if (ret == CKR_OK) {
                 setAttr.ulValueLen = sizeof(gotSet);
