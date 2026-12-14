@@ -456,6 +456,12 @@ versions may need to update templates or error-handling:
   `CKA_CERTIFICATE_TYPE` on a non-certificate object failed the whole call
   with `CKR_FUNCTION_FAILED`. In both cases the attribute's `ulValueLen` is
   set to `CK_UNAVAILABLE_INFORMATION`.
+- `C_GetAttributeValue` returns `CKR_ATTRIBUTE_SENSITIVE` for `CKA_SEED` of a
+  sensitive or non-extractable ML-DSA or ML-KEM private key. Previously it
+  returned `CKR_ATTRIBUTE_TYPE_INVALID`. The same holds for a token private
+  key whose key data is locked because the user is not logged in. wolfPKCS11
+  does not keep a key's seed yet, so `CKA_SEED` of any other private key still
+  returns `CKR_ATTRIBUTE_TYPE_INVALID`.
 - `CKA_KEY_TYPE` is only an attribute of key objects. Reading it from a
   certificate or data object now returns `CKR_ATTRIBUTE_TYPE_INVALID` (an
   X.509 certificate previously read back as `CKK_RSA`), `C_FindObjects` with
