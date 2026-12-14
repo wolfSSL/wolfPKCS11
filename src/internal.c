@@ -22629,6 +22629,7 @@ int WP11_Tls12_Master_Key_Derive(CK_SSL3_RANDOM_DATA* random,
 {
     int ret = 0;
     CK_ULONG ulSeedLen = 0;
+    CK_ULONG maxSeedLen;
     /* Read the lengths once, so the copies below match the allocation. */
     CK_ULONG clientLen = random->ulClientRandomLen;
     CK_ULONG serverLen = random->ulServerRandomLen;
@@ -22638,18 +22639,26 @@ int WP11_Tls12_Master_Key_Derive(CK_SSL3_RANDOM_DATA* random,
     macType = MechToMac(mech);
 
     if (macType == no_mac) {
+        return CKR_MECHANISM_PARAM_INVALID;
+    }
+    if (ulLabelLen > (CK_ULONG)MAX_PRF_LABSEED) {
         return BAD_FUNC_ARG;
     }
 
-    /* Reject CK_ULONG additions that wrap or that wouldn't fit word32 when
-     * later passed to wc_PRF_TLS. TLS 1.2 random length is fixed at 32 bytes
-     * per RFC 5246, but the PKCS#11 API accepts arbitrary CK_ULONG lengths
-     * from the caller, so guard explicitly. */
-    if (clientLen > (CK_ULONG)0xFFFFFFFF - serverLen) {
+    /* TLS 1.2 random length is fixed at 32 bytes per RFC 5246, but the
+     * PKCS#11 API accepts arbitrary CK_ULONG lengths from the caller.
+     * wc_PRF_TLS takes at most MAX_PRF_LABSEED bytes of label and seed, and
+     * before wolfSSL 5.9.4 it checks their sum in word32, which a seed near
+     * 4 GiB wraps. Bound each random before adding them, so that on LP64 the
+     * CK_ULONG sum can't wrap and allocate a seed shorter than the copies
+     * into it. */
+    maxSeedLen = (CK_ULONG)MAX_PRF_LABSEED - ulLabelLen;
+    if (clientLen > maxSeedLen || serverLen > maxSeedLen ||
+            clientLen + serverLen > maxSeedLen) {
         return CKR_MECHANISM_PARAM_INVALID;
     }
     ulSeedLen = clientLen + serverLen;
-    if (ulSeedLen == 0 || ulSeedLen > (CK_ULONG)0xFFFFFFFF) {
+    if (ulSeedLen == 0) {
         return CKR_MECHANISM_PARAM_INVALID;
     }
     pSeed = (byte*)XMALLOC(ulSeedLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
@@ -22862,7 +22871,16 @@ int WP11_Nss_Tls12_Master_Key_Derive(CK_BYTE_PTR pSessionHash,
     macType = MechToMac(mech);
 
     if (macType == no_mac) {
+        return CKR_MECHANISM_PARAM_INVALID;
+    }
+    if (ulLabelLen > (CK_ULONG)MAX_PRF_LABSEED) {
         return BAD_FUNC_ARG;
+    }
+    /* The session hash is the PRF seed: wc_PRF_TLS takes at most
+     * MAX_PRF_LABSEED bytes of label and seed, and before wolfSSL 5.9.4 it
+     * checks their sum in word32. */
+    if (ulSessionHashLen > (CK_ULONG)MAX_PRF_LABSEED - ulLabelLen) {
+        return CKR_MECHANISM_PARAM_INVALID;
     }
 
     if (key->lock != NULL)
