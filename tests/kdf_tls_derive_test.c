@@ -34,6 +34,7 @@
 #endif
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/misc.h>
+#include <wolfssl/wolfcrypt/kdf.h>
 
 #ifndef WOLFPKCS11_USER_SETTINGS
     #include <wolfpkcs11/options.h>
@@ -64,6 +65,14 @@
 #if defined(WOLFSSL_HAVE_PRF) && defined(WOLFPKCS11_NSS) && \
     defined(WIDE_CK_ULONG)
     #define NSS_EMS_WIDE_TEST
+#endif
+
+#ifdef WOLFSSL_HAVE_PRF
+/* Longest PRF seed: wc_PRF_TLS takes at most MAX_PRF_LABSEED bytes of label
+ * and seed. "master secret" and "key expansion" are both 13 bytes. */
+#define TLS_PRF_MAX_SEED      (MAX_PRF_LABSEED - 13)
+/* "extended master secret" is 22 bytes. */
+#define TLS_EMS_MAX_HASH      (MAX_PRF_LABSEED - 22)
 #endif
 
 #if !defined(NO_AES) && defined(HAVE_AES_CBC) && defined(WIDE_CK_ULONG)
@@ -1476,7 +1485,8 @@ cleanup:
 #endif
 
 #if defined(WOLFSSL_HAVE_PRF) && defined(WOLFPKCS11_NSS)
-/* The extended master secret is bound to a session hash. */
+/* The extended master secret is bound to a session hash the PRF can take,
+ * with a PRF hash it supports. */
 static int test_session_hash_required(CK_SESSION_HANDLE session)
 {
     CK_RV ret;
@@ -1486,8 +1496,10 @@ static int test_session_hash_required(CK_SESSION_HANDLE session)
     CK_NSS_TLS_EXTENDED_MASTER_KEY_DERIVE_PARAMS params;
     CK_MECHANISM mech = { CKM_NSS_TLS_EXTENDED_MASTER_KEY_DERIVE, &params,
                           sizeof(params) };
+    byte longHash[TLS_EMS_MAX_HASH];
     int result = 0;
 
+    XMEMSET(longHash, 0xAA, sizeof(longHash));
     ret = create_secret_base(session, CKK_GENERIC_SECRET, baseSecret,
                              sizeof(baseSecret), &base);
     CHECK_CKR(ret, "create TLS base key");
@@ -1506,6 +1518,24 @@ static int test_session_hash_required(CK_SESSION_HANDLE session)
     CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
              "extended master secret with NULL session hash rejected");
 
+    params.pSessionHash = longHash;
+    params.ulSessionHashLen = TLS_EMS_MAX_HASH;
+    ret = derive_generic(session, &mech, base, 48, &derived);
+    CHECK_CKR(ret, "extended master secret with longest session hash");
+    destroy_obj(session, &derived);
+
+    params.ulSessionHashLen++;
+    ret = derive_generic(session, &mech, base, 48, &derived);
+    CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
+             "extended master secret session hash longer than PRF takes "
+             "rejected");
+
+    params.ulSessionHashLen = 32;
+    params.prfHashMechanism = CKM_SHA1;
+    ret = derive_generic(session, &mech, base, 48, &derived);
+    CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
+             "extended master secret with unsupported PRF hash rejected");
+
 cleanup:
     destroy_obj(session, &derived);
     destroy_obj(session, &base);
@@ -1514,7 +1544,8 @@ cleanup:
 #endif
 
 #ifdef WOLFSSL_HAVE_PRF
-/* An unsupported protocol version is a mechanism parameter error. */
+/* An unsupported protocol version or PRF hash is a mechanism parameter
+ * error. */
 static int test_tls_master_version_param(CK_SESSION_HANDLE session)
 {
     CK_RV ret;
@@ -1544,6 +1575,12 @@ static int test_tls_master_version_param(CK_SESSION_HANDLE session)
     CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
              "TLS master secret derive with other version rejected");
 
+    version.minor = 3;
+    params.prfHashMechanism = CKM_SHA1;
+    ret = derive_generic(session, &mech, base, 48, &derived);
+    CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
+             "TLS master secret derive with unsupported PRF hash rejected");
+
 cleanup:
     destroy_obj(session, &derived);
     destroy_obj(session, &base);
@@ -1551,11 +1588,12 @@ cleanup:
 }
 #endif
 
-#if defined(WOLFSSL_HAVE_PRF) && defined(WIDE_CK_ULONG)
-/* A random length beyond 32 bits is rejected before the PRF seed is built. A
- * server random length of (CK_ULONG)-16 once wrapped the overflow check and
- * the seed length to 16 bytes, which the 32 byte client random overran. */
-static int test_tls_random_lengths_fit_word32(CK_SESSION_HANDLE session)
+#ifdef WOLFSSL_HAVE_PRF
+/* The PRF seed built from the randoms is bounded before it is allocated. On
+ * LP64 a server random length of (CK_ULONG)-16 once wrapped the overflow
+ * check and the seed length to 16 bytes, which the 32 byte client random
+ * overran. */
+static int test_tls_random_lengths_bounded(CK_SESSION_HANDLE session)
 {
     CK_RV ret;
     CK_OBJECT_HANDLE base = CK_INVALID_HANDLE;
@@ -1566,10 +1604,12 @@ static int test_tls_random_lengths_fit_word32(CK_SESSION_HANDLE session)
                           sizeof(params) };
     CK_TLS12_KEY_MAT_PARAMS matParams;
     CK_SSL3_KEY_MAT_OUT out;
+    byte longRandom[TLS_PRF_MAX_SEED];
     byte secret[48];
     int result = 0;
 
     XMEMSET(&out, 0, sizeof(out));
+    XMEMSET(longRandom, 0x62, sizeof(longRandom));
     XMEMSET(secret, 0x33, sizeof(secret));
     secret[0] = 3;
     secret[1] = 3;
@@ -1585,20 +1625,27 @@ static int test_tls_random_lengths_fit_word32(CK_SESSION_HANDLE session)
     params.RandomInfo.ulServerRandomLen = (CK_ULONG)0 - 16;
     ret = derive_generic(session, &mech, base, 48, &derived);
     CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
-             "master secret server random length wrapping seed rejected");
+             "master secret server random length (CK_ULONG)-16 rejected");
 
     tls_master_params_init(&params, &version);
     params.RandomInfo.ulClientRandomLen = (CK_ULONG)0 - 16;
     ret = derive_generic(session, &mech, base, 48, &derived);
     CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
-             "master secret client random length wrapping seed rejected");
+             "master secret client random length (CK_ULONG)-16 rejected");
 
+    /* Randoms that each fit the PRF but together don't. */
     tls_master_params_init(&params, &version);
-    params.RandomInfo.ulServerRandomLen =
-        LEN_ABOVE_WORD32(sizeof(serverRandom));
+    params.RandomInfo.pClientRandom = longRandom;
+    params.RandomInfo.ulClientRandomLen =
+        TLS_PRF_MAX_SEED - sizeof(serverRandom);
+    ret = derive_generic(session, &mech, base, 48, &derived);
+    CHECK_CKR(ret, "master secret derive with longest seed");
+    destroy_obj(session, &derived);
+
+    params.RandomInfo.ulClientRandomLen++;
     ret = derive_generic(session, &mech, base, 48, &derived);
     CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
-             "master secret server random length beyond 32 bits rejected");
+             "master secret seed longer than the PRF takes rejected");
 
     /* The key and MAC derive puts the server random first in the seed. */
     tls_key_mat_init(&matParams, &out, 256, 128, 0);
@@ -1610,13 +1657,7 @@ static int test_tls_random_lengths_fit_word32(CK_SESSION_HANDLE session)
     matParams.RandomInfo.ulServerRandomLen = (CK_ULONG)0 - 16;
     ret = tls_key_mat_derive(session, base, &matParams, NULL, 0);
     CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
-             "key and MAC server random length wrapping seed rejected");
-
-    tls_key_mat_init(&matParams, &out, 256, 128, 0);
-    matParams.RandomInfo.ulClientRandomLen = (CK_ULONG)0 - 16;
-    ret = tls_key_mat_derive(session, base, &matParams, NULL, 0);
-    CHECK_RV(ret, CKR_MECHANISM_PARAM_INVALID,
-             "key and MAC client random length wrapping seed rejected");
+             "key and MAC server random length (CK_ULONG)-16 rejected");
 
 cleanup:
     destroy_key_mat(session, &out);
@@ -2664,8 +2705,8 @@ static int kdf_tls_derive_test(void)
     if (test_tls_master_version_param(session) != 0)
         result = -1;
 #endif
-#if defined(WOLFSSL_HAVE_PRF) && defined(WIDE_CK_ULONG)
-    if (test_tls_random_lengths_fit_word32(session) != 0)
+#ifdef WOLFSSL_HAVE_PRF
+    if (test_tls_random_lengths_bounded(session) != 0)
         result = -1;
 #endif
 #ifdef WOLFSSL_HAVE_PRF
