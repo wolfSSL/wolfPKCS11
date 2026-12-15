@@ -11,6 +11,7 @@ if test -d .git; then
     mkdir .git/hooks
   fi
   ln -s -f ../../pre-commit.sh .git/hooks/pre-commit
+  ln -s -f ../../commit-msg.sh .git/hooks/commit-msg
 fi
 
 # if get an error about libtool not setup
