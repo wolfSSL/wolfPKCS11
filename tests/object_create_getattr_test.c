@@ -491,7 +491,8 @@ static void expect_unavailable(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE obj,
 #if defined(WOLFPKCS11_MLDSA) || defined(WOLFPKCS11_MLKEM)
 /* Generate a parameter-set based key pair as public session objects. */
 static CK_RV gen_pq_key_pair(CK_SESSION_HANDLE session, CK_MECHANISM_TYPE type,
-                             CK_ULONG paramSet, CK_OBJECT_HANDLE* pub,
+                             CK_ULONG paramSet, CK_BBOOL sensitive,
+                             CK_BBOOL extractable, CK_OBJECT_HANDLE* pub,
                              CK_OBJECT_HANDLE* priv)
 {
     CK_MECHANISM mech = { type, NULL, 0 };
@@ -500,8 +501,10 @@ static CK_RV gen_pq_key_pair(CK_SESSION_HANDLE session, CK_MECHANISM_TYPE type,
         { CKA_TOKEN,         &ckFalse,  sizeof(ckFalse)  },
     };
     CK_ATTRIBUTE privTmpl[] = {
-        { CKA_TOKEN,         &ckFalse,  sizeof(ckFalse)  },
-        { CKA_PRIVATE,       &ckFalse,  sizeof(ckFalse)  },
+        { CKA_TOKEN,         &ckFalse,     sizeof(ckFalse)     },
+        { CKA_PRIVATE,       &ckFalse,     sizeof(ckFalse)     },
+        { CKA_SENSITIVE,     &sensitive,   sizeof(sensitive)   },
+        { CKA_EXTRACTABLE,   &extractable, sizeof(extractable) },
     };
 
     return funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
@@ -535,14 +538,45 @@ static void check_pq_unavailable(CK_SESSION_HANDLE session,
     CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE noPub = CK_INVALID_HANDLE;
+    CK_ATTRIBUTE seed = { CKA_SEED, NULL, 0 };
+    CK_BBOOL prot;
+    const char* kind;
     char msg[96];
+    int i;
 
-    rv = gen_pq_key_pair(session, genMech, paramSet, &pub, &priv);
+    rv = gen_pq_key_pair(session, genMech, paramSet, CK_FALSE, CK_TRUE, &pub,
+                         &priv);
     snprintf(msg, sizeof(msg), "%s generate key pair", name);
     CHECK_RV(rv, msg, CKR_OK);
     if (rv == CKR_OK) {
         snprintf(msg, sizeof(msg), "%s private key CKA_SEED", name);
         expect_unavailable(session, priv, CKA_SEED, msg);
+        rv = funcList->C_GetAttributeValue(session, priv, &seed, 1);
+        CHECK_RV(rv, msg, CKR_ATTRIBUTE_TYPE_INVALID);
+        rv = funcList->C_GetAttributeValue(session, pub, &seed, 1);
+        snprintf(msg, sizeof(msg), "%s public key CKA_SEED", name);
+        CHECK_RV(rv, msg, CKR_ATTRIBUTE_TYPE_INVALID);
+    }
+    destroy_obj(session, &priv);
+    destroy_obj(session, &pub);
+
+    /* Unextractable and sensitive private keys report CKA_SEED as sensitive. */
+    for (i = 0; i < 2; i++) {
+        prot = (i == 0) ? CK_FALSE : CK_TRUE;
+        kind = (i == 0) ? "unextractable" : "sensitive";
+        rv = gen_pq_key_pair(session, genMech, paramSet, prot, prot, &pub,
+                             &priv);
+        snprintf(msg, sizeof(msg), "%s generate %s key pair", name, kind);
+        CHECK_RV(rv, msg, CKR_OK);
+        if (rv == CKR_OK) {
+            seed.ulValueLen = 0;
+            rv = funcList->C_GetAttributeValue(session, priv, &seed, 1);
+            snprintf(msg, sizeof(msg), "%s %s key CKA_SEED", name, kind);
+            CHECK_TRUE(rv == CKR_ATTRIBUTE_SENSITIVE &&
+                       seed.ulValueLen == CK_UNAVAILABLE_INFORMATION, msg);
+        }
+        destroy_obj(session, &priv);
+        destroy_obj(session, &pub);
     }
 
     rv = create_pq_params_only(session, keyType, paramSet, &noPub);
@@ -567,7 +601,8 @@ static void check_param_set_len(CK_SESSION_HANDLE session,
     char msg[96];
     int i;
 
-    rv = gen_pq_key_pair(session, genMech, paramSet, &pub, &priv);
+    rv = gen_pq_key_pair(session, genMech, paramSet, CK_FALSE, CK_TRUE, &pub,
+                         &priv);
     snprintf(msg, sizeof(msg), "%s generate key pair", name);
     CHECK_RV(rv, msg, CKR_OK);
     for (i = 0; rv == CKR_OK && i < 2; i++) {

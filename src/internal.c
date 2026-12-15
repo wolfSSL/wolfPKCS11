@@ -18133,7 +18133,10 @@ static int MldsaObject_GetAttr(WP11_Object* object, CK_ATTRIBUTE_TYPE type,
             break;
         case CKA_SEED:
             *len = CK_UNAVAILABLE_INFORMATION;
-            ret = NOT_AVAILABLE_E;
+            if ((object->objClass == CKO_PRIVATE_KEY) && (noPriv || noKey))
+                ret = CKR_ATTRIBUTE_SENSITIVE;
+            else
+                ret = NOT_AVAILABLE_E;
             break;
         case CKA_VALUE:
             if (object->objClass == CKO_PRIVATE_KEY) {
@@ -18330,7 +18333,10 @@ static int MlKemObject_GetAttr(WP11_Object* object, CK_ATTRIBUTE_TYPE type,
             break;
         case CKA_SEED:
             *len = CK_UNAVAILABLE_INFORMATION;
-            ret = NOT_AVAILABLE_E;
+            if ((object->objClass == CKO_PRIVATE_KEY) && (noPriv || noKey))
+                ret = CKR_ATTRIBUTE_SENSITIVE;
+            else
+                ret = NOT_AVAILABLE_E;
             break;
         case CKA_VALUE:
             if (object->objClass == CKO_PRIVATE_KEY) {
