@@ -118,6 +118,7 @@ static int noRoomType = -1;     /* Type the store has no room for more of */
 static int noRoomCnt;           /* New records refused for their type */
 static int failTokenCnt;        /* Opens for writing the token record still
                                  * to fail */
+static int failObjectCnt;       /* Commits of object records still to fail */
 static int failCommitCode = STORE_FAIL_E;   /* Code of a failed commit */
 static int failOpenCode = STORE_FAIL_E;     /* Code of a failed write open */
 
@@ -187,6 +188,12 @@ static int store_close(void* store, int commit)
             /* As a failed flash commit: the record keeps its old data. */
             injectCnt++;
             ret = failCommitCode;
+        }
+        else if (handle->type == WOLFPKCS11_STORE_OBJECT &&
+                failObjectCnt > 0) {
+            failObjectCnt--;
+            injectCnt++;
+            ret = STORE_FAIL_E;
         }
         else {
             ret = store_commit(handle);
@@ -814,6 +821,38 @@ static int so_pin_store_fail_test(void)
     return 0;
 }
 
+#if defined(HAVE_ECC) || (defined(WOLFPKCS11_LMS_PRIVATE) && \
+    defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT))
+/* Find the token objects of a class. With an id of 0 or more only those that
+ * have it. Returns the number found, or -1 on error. */
+static int find_class(CK_SESSION_HANDLE session, CK_OBJECT_CLASS objClass,
+    int id, CK_OBJECT_HANDLE* found, int max)
+{
+    byte idByte = (byte)id;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_TOKEN, &ckTrue,   sizeof(ckTrue)   },
+        { CKA_CLASS, &objClass, sizeof(objClass) },
+        { CKA_ID,    &idByte,   sizeof(idByte)   },
+    };
+    CK_ULONG cnt = 0;
+    CK_RV rv;
+
+    rv = funcList->C_FindObjectsInit(session, tmpl, (id < 0) ? 2 : 3);
+    if (rv == CKR_OK) {
+        rv = funcList->C_FindObjects(session, found, (CK_ULONG)max, &cnt);
+        (void)funcList->C_FindObjectsFinal(session);
+    }
+    return (rv == CKR_OK) ? (int)cnt : -1;
+}
+
+static void full_store_end(void)
+{
+    (void)funcList->C_Finalize(NULL);
+    storeLimit = STORE_RECORDS;
+}
+
+#endif
+
 #ifdef HAVE_ECC
 /* EC key pairs on the token of the full store tests. */
 #define FULL_PAIRS          4
@@ -857,28 +896,6 @@ static CK_RV gen_ecc(CK_SESSION_HANDLE session, byte id, CK_OBJECT_HANDLE* pub)
     return funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
         sizeof(pubTmpl) / sizeof(pubTmpl[0]), privTmpl,
         sizeof(privTmpl) / sizeof(privTmpl[0]), pub, &priv);
-}
-
-/* Find the token objects of a class. With an id of 0 or more only those that
- * have it. Returns the number found, or -1 on error. */
-static int find_class(CK_SESSION_HANDLE session, CK_OBJECT_CLASS objClass,
-    int id, CK_OBJECT_HANDLE* found, int max)
-{
-    byte idByte = (byte)id;
-    CK_ATTRIBUTE tmpl[] = {
-        { CKA_TOKEN, &ckTrue,   sizeof(ckTrue)   },
-        { CKA_CLASS, &objClass, sizeof(objClass) },
-        { CKA_ID,    &idByte,   sizeof(idByte)   },
-    };
-    CK_ULONG cnt = 0;
-    CK_RV rv;
-
-    rv = funcList->C_FindObjectsInit(session, tmpl, (id < 0) ? 2 : 3);
-    if (rv == CKR_OK) {
-        rv = funcList->C_FindObjects(session, found, (CK_ULONG)max, &cnt);
-        (void)funcList->C_FindObjectsFinal(session);
-    }
-    return (rv == CKR_OK) ? (int)cnt : -1;
 }
 
 /* Provision a token holding an AES key and then the EC key pairs, in a store
@@ -964,12 +981,6 @@ static int reset_and_check(CK_SESSION_HANDLE* session, int pubs, int secrets)
     }
     CHECK(verified == pubs, "Public keys verify");
     return 0;
-}
-
-static void full_store_end(void)
-{
-    (void)funcList->C_Finalize(NULL);
-    storeLimit = STORE_RECORDS;
 }
 
 /* An object that finds room for only one of its records is not added and
@@ -1109,6 +1120,8 @@ static int token_record_fail_test(void)
 
 #if defined(WOLFPKCS11_LMS_PRIVATE) && \
     defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)
+static int hssLeaf = -1;        /* Leaf of the last HSS signature */
+
 /* Sign once with the HSS private key priv. */
 static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
 {
@@ -1122,6 +1135,9 @@ static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
     if (rv == CKR_OK) {
         rv = funcList->C_Sign(session, msg, sizeof(msg) - 1, sig, &sigLen);
     }
+    /* A key of one level: [u32 0][u32 leaf]... */
+    if (rv == CKR_OK)
+        hssLeaf = (sig[6] << 8) | sig[7];
     return rv;
 }
 
@@ -1179,10 +1195,11 @@ static int hss_store_test(void)
     rv = hss_sign(session, priv);
     CHECK_RV(rv, "HSS sign");
 
-    /* The key moves into id 0: its key record, the old record's overwrite
-     * and its object record commit, then the token record does not. */
+    /* The key moves into id 0: an empty key record, its object record, its
+     * key record and the old record's overwrite commit, then the token record
+     * does not. */
     injected = injectCnt;
-    failCommitAt = commitCnt + 3;
+    failCommitAt = commitCnt + 4;
     rv = destroy_obj(session, "hssOld");
     failCommitAt = -1;
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed commit fails the destroy");
@@ -1475,6 +1492,209 @@ static int hss_failed_move_keygen_test(void)
     (void)funcList->C_Finalize(NULL);
     return 0;
 }
+
+/* Generate an HSS key pair on the token with a CKA_ID. */
+static CK_RV hss_gen(CK_SESSION_HANDLE session, byte id,
+    CK_OBJECT_HANDLE* priv)
+{
+    CK_OBJECT_HANDLE pub;
+    CK_ULONG levels = 1;
+    CK_ULONG lmsType = CKL_LMS_SHA256_M32_H5;
+    CK_ULONG lmotsType = CKL_LMOTS_SHA256_N32_W4;
+    CK_MECHANISM mech = { CKM_HSS_KEY_PAIR_GEN, NULL, 0 };
+    CK_ATTRIBUTE pubTmpl[] = {
+        { CKA_TOKEN, &ckTrue, sizeof(ckTrue) },
+    };
+    CK_ATTRIBUTE privTmpl[] = {
+        { CKA_TOKEN, &ckTrue, sizeof(ckTrue) },
+        { CKA_ID,    &id,     sizeof(id)     },
+        { CKA_HSS_LEVELS,      &levels, sizeof(levels) },
+        { CKA_HSS_LMS_TYPES,   &lmsType, sizeof(lmsType) },
+        { CKA_HSS_LMOTS_TYPES, &lmotsType, sizeof(lmotsType) },
+    };
+
+    return funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
+        sizeof(pubTmpl) / sizeof(pubTmpl[0]), privTmpl,
+        sizeof(privTmpl) / sizeof(privTmpl[0]), &pub, priv);
+}
+
+/* Start on an empty store, with a provisioned token. */
+static int hss_room_setup(CK_SESSION_HANDLE* session)
+{
+    CK_RV rv;
+
+    store_free();
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize");
+    rv = provision();
+    CHECK_RV(rv, "Provision token");
+    rv = open_user_session(session);
+    CHECK_RV(rv, "Open user session");
+    return 0;
+}
+
+/* Reset as reset_and_check() does. The HSS key with the CKA_ID must sign with
+ * the leaf after the last one used. */
+static int hss_reset_and_sign(CK_SESSION_HANDLE* session, byte id,
+    CK_OBJECT_HANDLE* priv)
+{
+    CK_RV rv;
+    int leaf = hssLeaf;
+
+    storeOff = 1;
+    (void)funcList->C_Finalize(NULL);
+    storeOff = 0;
+    noRoomType = -1;
+    failObjectCnt = 0;
+
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize after a reset");
+    rv = open_user_session(session);
+    CHECK_RV(rv, "Open user session after a reset");
+    CHECK(find_class(*session, CKO_PRIVATE_KEY, id, priv, 1) == 1,
+          "Find the HSS key after a reset");
+    rv = hss_sign(*session, *priv);
+    CHECK_RV(rv, "HSS sign after a reset");
+    CHECK(hssLeaf == leaf + 1, "Next leaf used after a reset");
+    return 0;
+}
+
+/* A destroy that can't store the object record of the HSS key it moves, on
+ * either try, leaves the key's state where the stored token names it. */
+static int hss_move_object_fail_test(int full)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv;
+    int used;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = create_obj(session, "hssObjOld");
+    CHECK_RV(rv, "Create the object at id 0");
+    rv = hss_gen(session, 1, &priv);
+    CHECK_RV(rv, "HSS keygen");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+    used = store_used();
+
+    /* With no room the first try doesn't get as far as the object record. */
+    if (full)
+        storeLimit = used;
+    failObjectCnt = full ? 1 : 2;
+    rv = destroy_obj(session, "hssObjOld");
+    CHECK(rv == CKR_FUNCTION_FAILED, "Failed object record fails the destroy");
+    CHECK(failObjectCnt == 0, "Object record failed on both tries");
+    CHECK(store_used() == used, "Failed destroy leaves no record");
+    if (hss_reset_and_sign(&session, 1, &priv) != 0)
+        return -1;
+    CHECK(find_obj(session, "hssObjOld") == 1, "Object still there");
+
+    rv = destroy_obj(session, "hssObjOld");
+    CHECK_RV(rv, "Destroy moves the HSS key");
+    CHECK(store_used() == used - 2, "Records of the destroyed object gone");
+    if (hss_reset_and_sign(&session, 1, &priv) != 0)
+        return -1;
+    CHECK(find_obj(session, "hssObjOld") == 0, "Object gone");
+    full_store_end();
+    return 0;
+}
+
+/* With no room for the HSS key's record at the freed id, nothing in use is
+ * written over, so the token loads even when the destroyed object's record
+ * can't be removed to make room. */
+static int hss_move_refused_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = create_obj(session, "hssRefOld");
+    CHECK_RV(rv, "Create the object at id 0");
+    rv = hss_gen(session, 1, &priv);
+    CHECK_RV(rv, "HSS keygen");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+
+    storeLimit = store_used();
+    failRemoveAt = removeCnt;
+    rv = destroy_obj(session, "hssRefOld");
+    failRemoveAt = -1;
+    CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
+    if (hss_reset_and_sign(&session, 1, &priv) != 0)
+        return -1;
+    CHECK(find_obj(session, "hssRefOld") == 1, "Object still there");
+    full_store_end();
+    return 0;
+}
+
+/* The same when the destroyed object is an HSS key too, whose record the
+ * moved one's would replace. */
+static int hss_replace_object_fail_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE old, priv;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = hss_gen(session, 1, &old);
+    CHECK_RV(rv, "HSS keygen of the destroyed key");
+    rv = hss_gen(session, 2, &priv);
+    CHECK_RV(rv, "HSS keygen of the moved key");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+
+    failObjectCnt = 1;
+    rv = funcList->C_DestroyObject(session, old);
+    CHECK(rv == CKR_FUNCTION_FAILED, "Failed object record fails the destroy");
+    CHECK(failObjectCnt == 0, "Object record failed");
+    if (hss_reset_and_sign(&session, 2, &priv) != 0)
+        return -1;
+    full_store_end();
+    return 0;
+}
+
+/* A destroy of an HSS key that finds no room for the object that takes its
+ * id, even in place of the key's record, puts the key's state back. */
+static int hss_no_room_destroy_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv;
+    int used;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = hss_gen(session, 1, &priv);
+    CHECK_RV(rv, "HSS keygen");
+    rv = create_obj(session, "hssRoomNew");
+    CHECK_RV(rv, "Create the object that is moved");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+    used = store_used();
+
+    storeLimit = used;
+    noRoomType = WOLFPKCS11_STORE_DATA;
+    noRoomCnt = 0;
+    rv = funcList->C_DestroyObject(session, priv);
+    CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
+    CHECK(noRoomCnt == 2, "Tried again in place of the HSS key");
+    CHECK(store_used() == used, "Failed destroy leaves no record");
+    if (hss_reset_and_sign(&session, 1, &priv) != 0)
+        return -1;
+
+    rv = funcList->C_DestroyObject(session, priv);
+    CHECK_RV(rv, "Destroy in a full store");
+    CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) == NULL,
+          "State of the destroyed key gone");
+    CHECK(store_used() == used - 2, "Records of the destroyed key gone");
+    CHECK(find_obj(session, "hssRoomNew") == 1, "Moved object still there");
+    full_store_end();
+    return 0;
+}
 #endif
 
 #if defined(WOLFPKCS11_XMSS_PRIVATE) && \
@@ -1547,7 +1767,7 @@ static int xmss_store_test(void)
     CHECK_RV(rv, "XMSS sign");
 
     injected = injectCnt;
-    failCommitAt = commitCnt + 3;
+    failCommitAt = commitCnt + 4;
     rv = destroy_obj(session, "xmssOld");
     failCommitAt = -1;
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed commit fails the destroy");
@@ -1619,6 +1839,16 @@ int main(int argc, char* argv[])
         ret = hss_failed_move_keygen_test();
     if (ret == 0)
         ret = hss_read_open_fail_test();
+    if (ret == 0)
+        ret = hss_move_object_fail_test(0);
+    if (ret == 0)
+        ret = hss_move_object_fail_test(1);
+    if (ret == 0)
+        ret = hss_move_refused_test();
+    if (ret == 0)
+        ret = hss_replace_object_fail_test();
+    if (ret == 0)
+        ret = hss_no_room_destroy_test();
 #endif
 #if defined(WOLFPKCS11_XMSS_PRIVATE) && \
     defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)

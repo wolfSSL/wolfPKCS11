@@ -7687,16 +7687,22 @@ static int wp11_Object_Store_Object(WP11_Object* object, int tokenId, int objId)
 static int wp11_Object_Store(WP11_Object* object, int tokenId, int objId)
 {
     int ret = 0;
+    /* Without a batch the object record goes last. An object that replaces one
+     * of another store type needs a new key or value record, which a full
+     * store refuses, and the replaced object's record must still be there. */
+    int keyLast = wp11_storage_atomic();
 
     /* Bind decoded key data to the current policy before writing anything, so
      * a failure leaves the stored record unchanged. */
     if (object->unbound && !object->encoded && wp11_Object_IsEncrypted(object))
         ret = wp11_Object_Encode(object, 0);
-#ifdef WP11_STORE_BATCH
-    /* Open access to key object. */
-    if (ret == 0)
-        ret = wp11_Object_Store_Object(object, tokenId, objId);
+#if defined(WOLFPKCS11_STATEFUL_SIG_PRIVATE) && !defined(WP11_STORE_BATCH)
+    if (ret == 0 && wp11_Stateful_IsKey(object))
+        ret = wp11_Stateful_Reserve(object, tokenId, objId, &keyLast);
 #endif
+    /* Open access to key object. */
+    if (ret == 0 && keyLast)
+        ret = wp11_Object_Store_Object(object, tokenId, objId);
 
     if (ret == 0) {
         if (object->objClass == CKO_CERTIFICATE) {
@@ -7763,13 +7769,8 @@ static int wp11_Object_Store(WP11_Object* object, int tokenId, int objId)
             }
         }
     }
-#ifndef WP11_STORE_BATCH
-    /* Without a batch the object record goes last. An object that replaces one
-     * of another store type needs a new key or value record, which a full
-     * store refuses, and the replaced object's record must still be there. */
-    if (ret == 0)
+    if (ret == 0 && !keyLast)
         ret = wp11_Object_Store_Object(object, tokenId, objId);
-#endif
 
     return ret;
 }
@@ -9379,16 +9380,24 @@ static int wp11_Token_StoreMoved(WP11_Token* token, int tokenId, int err)
     int type = wp11_Object_StoreType(object);
     int movedType = wp11_Object_StoreType(moved);
 
-    if (type < 0 || movedType < 0 || type == movedType ||
-            wp11_storage_remove(type, tokenId, id) != 0) {
+    if (type < 0 || movedType < 0 || type == movedType)
+        return err;
+#ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+    /* Its record is only removed when it can be put back. */
+    if (wp11_Stateful_IsKey(object) &&
+            wp11_Stateful_Detach(object, tokenId, id) != 0) {
         return err;
     }
+#endif
+    if (wp11_storage_remove(type, tokenId, id) != 0)
+        return err;
 
     ret = wp11_Object_Store(moved, tokenId, id);
     if (ret != 0) {
     #ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
-        /* The record of a stateful key may be its only one by now. */
-        if (!wp11_Stateful_IsKey(moved))
+        /* A stateful key whose record at the old id was overwritten has its
+         * only one here. */
+        if (!wp11_Stateful_IsKey(moved) || moved->statefulHomeId != id + 1)
     #endif
             (void)wp11_storage_remove(movedType, tokenId, id);
         (void)wp11_Object_Store(object, tokenId, id);
