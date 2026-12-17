@@ -661,6 +661,62 @@ void wp11_Stateful_StoreDone(WP11_Token* token, int committed)
     }
 }
 
+/* Leave o, at objId, without a state, in memory and on storage. */
+static void wp11_Stateful_DropCopy(WP11_Token* token, WP11_Object* o,
+    int tokenId, int objId)
+{
+    XFREE(o->keyData, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    o->keyData = NULL;
+    o->keyDataLen = 0;
+    /* No home, so a store pass clears the record at objId. A signature waits
+     * for that pass. */
+    o->statefulHomeId = 0;
+    if (wp11_storage_atomic() ||
+            wp11_Stateful_ClearAt(o, tokenId, objId) != 0) {
+        token->storeDirty = 1;
+    }
+}
+
+/* Keep one object for each stateful key of a token that was just loaded.
+ *
+ * Without a batch, a destroy that moves a key to the id of another one of its
+ * type writes the new record before it overwrites the old one. A reset in
+ * between leaves two objects that would sign with the same leaves. The record
+ * that is further on is kept, or else the newest object's. */
+void wp11_Stateful_DropCopies(WP11_Token* token, int tokenId)
+{
+    WP11_Object* a;
+    WP11_Object* b;
+    WP11_StatefulRec recA;
+    WP11_StatefulRec recB;
+    int idA = token->objCnt - 1;
+    int idB;
+
+    for (a = token->object; a != NULL; a = a->next, idA--) {
+        /* A device holds the state of its keys itself. */
+        if (!wp11_Stateful_IsKey(a) || wp11_Stateful_Parse(a->keyData,
+                (word32)a->keyDataLen, &recA) != 0 ||
+                recA.kind != WP11_STATEFUL_KIND_SEALED) {
+            continue;
+        }
+        idB = idA - 1;
+        for (b = a->next; b != NULL; b = b->next, idB--) {
+            if (!wp11_Stateful_IsKey(b) ||
+                    wp11_Stateful_StoreType(a) != wp11_Stateful_StoreType(b) ||
+                    wp11_Stateful_Parse(b->keyData, (word32)b->keyDataLen,
+                        &recB) != 0 ||
+                    !wp11_Stateful_SameKey(&recA, &recB)) {
+                continue;
+            }
+            if (recB.count > recA.count) {
+                wp11_Stateful_DropCopy(token, a, tokenId, idA);
+                break;
+            }
+            wp11_Stateful_DropCopy(token, b, tokenId, idB);
+        }
+    }
+}
+
 int wp11_Stateful_OnDevice(WP11_Object* object)
 {
     int ret = 0;

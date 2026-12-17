@@ -781,6 +781,8 @@ static int so_pin_store_fail_test(void)
 
 #if defined(WOLFPKCS11_LMS_PRIVATE) && \
     defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)
+static int hssLeaf = -1;        /* Leaf of the last HSS signature */
+
 /* Sign once with the HSS private key priv. */
 static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
 {
@@ -794,6 +796,9 @@ static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
     if (rv == CKR_OK) {
         rv = funcList->C_Sign(session, msg, sizeof(msg) - 1, sig, &sigLen);
     }
+    /* A key of one level: [u32 0][u32 leaf]... */
+    if (rv == CKR_OK)
+        hssLeaf = (sig[6] << 8) | sig[7];
     return rv;
 }
 
@@ -1018,6 +1023,133 @@ static int hss_clear_remove_test(void)
     CHECK_RV(rv, "Find the moved key");
     rv = hss_sign(session, privK);
     CHECK(rv == CKR_DEVICE_ERROR, "Moved key does not sign after a reload");
+    (void)funcList->C_Logout(session);
+    (void)funcList->C_CloseSession(session);
+    (void)funcList->C_Finalize(NULL);
+    return 0;
+}
+
+/* Copy the record of a type from one store id to another. */
+static int store_copy(int type, CK_ULONG from, CK_ULONG to)
+{
+    StoreRecord* rec = store_find(type, slot, from);
+    StoreHandle handle;
+
+    if (rec == NULL)
+        return 0;
+    XMEMSET(&handle, 0, sizeof(handle));
+    handle.type = type;
+    handle.id1 = slot;
+    handle.id2 = to;
+    handle.len = rec->len;
+    handle.data = (unsigned char*)malloc(rec->len + 1);
+    if (handle.data == NULL)
+        return 0;
+    XMEMCPY(handle.data, rec->data, rec->len);
+    return store_commit(&handle) == 0;
+}
+
+/* A reset in the middle of a destroy that moves an HSS key over another one
+ * can leave the key's records at both ids. Only one of the two objects may
+ * sign, also once the other one is destroyed. With failClear the record of
+ * the one that may not can't be removed as the token loads. */
+static int hss_interrupted_move_test(int failClear)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE pub, privD, priv;
+    CK_OBJECT_HANDLE found[3];
+    CK_ULONG cnt = 0;
+    CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
+    CK_ATTRIBUTE classTmpl = { CKA_CLASS, &privClass, sizeof(privClass) };
+    CK_ULONG levels = 1;
+    CK_ULONG lmsType = CKL_LMS_SHA256_M32_H5;
+    CK_ULONG lmotsType = CKL_LMOTS_SHA256_N32_W4;
+    CK_MECHANISM mech = { CKM_HSS_KEY_PAIR_GEN, NULL, 0 };
+    CK_ATTRIBUTE pubTmpl[] = {
+        { CKA_TOKEN,          &ckTrue,    sizeof(ckTrue)    },
+    };
+    CK_ATTRIBUTE privTmpl[] = {
+        { CKA_TOKEN, &ckTrue, sizeof(ckTrue) },
+        { CKA_HSS_LEVELS,      &levels, sizeof(levels) },
+        { CKA_HSS_LMS_TYPES,   &lmsType, sizeof(lmsType) },
+        { CKA_HSS_LMOTS_TYPES, &lmotsType, sizeof(lmotsType) },
+    };
+
+    store_free();
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize");
+    rv = provision();
+    CHECK_RV(rv, "Provision token");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session");
+    rv = funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
+        sizeof(pubTmpl) / sizeof(pubTmpl[0]), privTmpl,
+        sizeof(privTmpl) / sizeof(privTmpl[0]), &pub, &privD);
+    CHECK_RV(rv, "HSS keygen of the destroyed key");
+    rv = funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
+        sizeof(pubTmpl) / sizeof(pubTmpl[0]), privTmpl,
+        sizeof(privTmpl) / sizeof(privTmpl[0]), &pub, &priv);
+    CHECK_RV(rv, "HSS keygen of the moved key");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+    CHECK(hssLeaf == 0, "First leaf used");
+    (void)funcList->C_Logout(session);
+    (void)funcList->C_CloseSession(session);
+    (void)funcList->C_Finalize(NULL);
+
+    /* The records as the destroy leaves them before it overwrites the key
+     * record at the moved key's old id. */
+    CHECK(store_copy(WOLFPKCS11_STORE_OBJECT, 3, 1), "Copy the object record");
+    CHECK(store_copy(WOLFPKCS11_STORE_HSSKEY_PRIV, 3, 1),
+          "Copy the key record");
+
+    if (failClear)
+        failRemoveHssId = 1;
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize after a reset");
+    CHECK((store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) != NULL) ==
+          failClear, "Other record removed by the load");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session after a reset");
+    rv = funcList->C_FindObjectsInit(session, &classTmpl, 1);
+    CHECK_RV(rv, "Find init");
+    rv = funcList->C_FindObjects(session, found, 3, &cnt);
+    CHECK_RV(rv, "Find the private keys");
+    (void)funcList->C_FindObjectsFinal(session);
+    CHECK(cnt == 2, "Two private keys");
+    priv = found[0];
+    if (failClear) {
+        rv = hss_sign(session, priv);
+        CHECK(rv != CKR_OK, "No sign while the other record is there");
+        failRemoveHssId = -1;
+    }
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign after a reset");
+    CHECK(hssLeaf == 1, "Next leaf used");
+    CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) == NULL,
+          "Other record removed");
+
+    rv = funcList->C_DestroyObject(session, priv);
+    CHECK_RV(rv, "Destroy the key that signs");
+    rv = hss_find(session, &priv);
+    CHECK_RV(rv, "Find the other one");
+    rv = hss_sign(session, priv);
+    CHECK(rv == CKR_DEVICE_ERROR, "The other one does not sign");
+    (void)funcList->C_Logout(session);
+    (void)funcList->C_CloseSession(session);
+    (void)funcList->C_Finalize(NULL);
+
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize again");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session");
+    rv = hss_find(session, &priv);
+    CHECK_RV(rv, "Find the other one after a reload");
+    rv = hss_sign(session, priv);
+    CHECK(rv == CKR_DEVICE_ERROR, "It does not sign after a reload");
+    rv = funcList->C_DestroyObject(session, priv);
+    CHECK_RV(rv, "Destroy it");
     (void)funcList->C_Logout(session);
     (void)funcList->C_CloseSession(session);
     (void)funcList->C_Finalize(NULL);
@@ -1272,6 +1404,10 @@ int main(int argc, char* argv[])
         ret = hss_lost_record_test();
     if (ret == 0)
         ret = hss_clear_remove_test();
+    if (ret == 0)
+        ret = hss_interrupted_move_test(0);
+    if (ret == 0)
+        ret = hss_interrupted_move_test(1);
     if (ret == 0)
         ret = hss_failed_move_keygen_test();
     if (ret == 0)
