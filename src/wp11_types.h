@@ -652,6 +652,9 @@ typedef struct WP11_Token {
                                         * still to be removed                 */
     byte storeLoginDirty;              /* Failed login counts changed since
                                         * the token record was stored         */
+    int storeObjCnt;                   /* Objects the stored token record
+                                        * names, or -1 when not known. Only
+                                        * used without a store batch          */
     int storeSoFailBase;               /* SO failed logins last stored        */
     int storeUserFailBase;             /* User failed logins last stored      */
     WP11_Object* storeUnstoreObj;      /* Object a destroy removes            */
