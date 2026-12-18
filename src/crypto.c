@@ -14434,11 +14434,6 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
     if (WP11_Object_GetClass(pubObj) != CKO_PUBLIC_KEY)
         return CKR_KEY_HANDLE_INVALID;
 
-    ret = CheckOpSupportedRv(pubObj, CKA_ENCAPSULATE,
-                             CKR_KEY_FUNCTION_NOT_PERMITTED);
-    if (ret != CKR_OK)
-        return (CK_RV)ret;
-
     /* Only require R/W session for token objects */
     if (!WP11_Session_IsRW(session)) {
         CK_ATTRIBUTE* tokenAttr = NULL;
@@ -14471,7 +14466,12 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                 pMechanism->ulParameterLen != 0) {
                 return CKR_MECHANISM_PARAM_INVALID;
             }
-            rv = CheckKemValueLen(pTemplate, ulAttributeCount);
+            if (WP11_Object_GetType(pubObj) != CKK_ML_KEM)
+                return CKR_KEY_TYPE_INCONSISTENT;
+            rv = (CK_RV)CheckOpSupportedRv(pubObj, CKA_ENCAPSULATE,
+                                           CKR_KEY_FUNCTION_NOT_PERMITTED);
+            if (rv == CKR_OK)
+                rv = CheckKemValueLen(pTemplate, ulAttributeCount);
             if (rv != CKR_OK)
                 return rv;
             ret = WP11_MlKem_Encapsulate(pubObj, &derivedKey, &keyLen,
@@ -14579,14 +14579,9 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
 
     ret = WP11_Object_Find(session, hPrivateKey, &privObj);
     if (ret != 0)
-        return CKR_KEY_HANDLE_INVALID;
+        return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
     if (WP11_Object_GetClass(privObj) != CKO_PRIVATE_KEY)
-        return CKR_KEY_HANDLE_INVALID;
-
-    ret = CheckOpSupportedRv(privObj, CKA_DECAPSULATE,
-                             CKR_KEY_FUNCTION_NOT_PERMITTED);
-    if (ret != CKR_OK)
-        return (CK_RV)ret;
+        return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
 
     /* Only require R/W session for token objects */
     if (!WP11_Session_IsRW(session)) {
@@ -14620,7 +14615,12 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
                 pMechanism->ulParameterLen != 0) {
                 return CKR_MECHANISM_PARAM_INVALID;
             }
-            rv = CheckKemValueLen(pTemplate, ulAttributeCount);
+            if (WP11_Object_GetType(privObj) != CKK_ML_KEM)
+                return CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT;
+            rv = (CK_RV)CheckOpSupportedRv(privObj, CKA_DECAPSULATE,
+                                           CKR_KEY_FUNCTION_NOT_PERMITTED);
+            if (rv == CKR_OK)
+                rv = CheckKemValueLen(pTemplate, ulAttributeCount);
             if (rv != CKR_OK)
                 return rv;
             ret = WP11_MlKem_Decapsulate(privObj, &derivedKey, &keyLen,
