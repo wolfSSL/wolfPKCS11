@@ -33,6 +33,10 @@
 #include <wolfssl/wolfcrypt/wc_encrypt.h>
 #include <wolfssl/wolfcrypt/hash.h>
 
+#include <wolfpkcs11/pkcs11.h>
+#include <wolfpkcs11/version.h>
+
+/* WOLFPKCS11_* feature macros are defined by pkcs11.h. */
 #ifdef WOLFPKCS11_MLDSA
 #include <wolfssl/wolfcrypt/wc_mldsa.h>
 #endif
@@ -44,9 +48,6 @@
 #ifdef WOLFPKCS11_XMSS
 #include <wolfssl/wolfcrypt/wc_xmss.h>
 #endif
-
-#include <wolfpkcs11/pkcs11.h>
-#include <wolfpkcs11/version.h>
 
 /* wc_ForceZero was added in wolfSSL 5.8.4. Provide a fallback for older
  * versions to securely zero sensitive memory. */

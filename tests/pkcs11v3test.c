@@ -28,14 +28,14 @@
 #endif
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/misc.h>
-#ifdef WOLFPKCS11_MLKEM
-    #include <wolfssl/wolfcrypt/wc_mlkem.h>
-#endif
 
 #ifndef WOLFPKCS11_USER_SETTINGS
     #include <wolfpkcs11/options.h>
 #endif
 #include <wolfpkcs11/pkcs11.h>
+#ifdef WOLFPKCS11_MLKEM
+    #include <wolfssl/wolfcrypt/wc_mlkem.h>
+#endif
 
 #ifndef HAVE_PKCS11_STATIC
 #include <dlfcn.h>
