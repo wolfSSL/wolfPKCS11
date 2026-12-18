@@ -1145,6 +1145,9 @@ static int derive_token_key(byte* key, word32 keySz)
     size_t sz = 0;
     size_t off = 32;
     byte* seed;
+#ifdef WOLFPKCS11_PBKDF2
+    int ret;
+#endif
 
     store_path(path, sizeof(path), "token", -1);
     if (read_file(path, data, sizeof(data), &sz) != 0)
@@ -1161,8 +1164,11 @@ static int derive_token_key(byte* key, word32 keySz)
         return -1;
     seed = data + off;
 #ifdef WOLFPKCS11_PBKDF2
-    return wc_PBKDF2(key, userPin, (int)sizeof(userPin) - 1, seed, 16,
-                     PBKDF2_ITERATIONS, (int)keySz, WC_SHA256);
+    PRIVATE_KEY_UNLOCK();
+    ret = wc_PBKDF2(key, userPin, (int)sizeof(userPin) - 1, seed, 16,
+                    PBKDF2_ITERATIONS, (int)keySz, WC_SHA256);
+    PRIVATE_KEY_LOCK();
+    return ret;
 #else
     return wc_scrypt(key, userPin, (int)sizeof(userPin) - 1, seed, 16,
                      WP11_HASH_PIN_COST, WP11_HASH_PIN_BLOCKSIZE,

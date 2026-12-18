@@ -1500,8 +1500,11 @@ static CK_RV mlkem_keypair_from_seed(CK_ML_KEM_PARAMETER_SET_TYPE paramSet,
         if (privData == NULL || pubData == NULL)
             rv = CKR_HOST_MEMORY;
     }
-    if (ret == 0 && rv == CKR_OK)
+    if (ret == 0 && rv == CKR_OK) {
+        PRIVATE_KEY_UNLOCK();
         ret = wc_MlKemKey_EncodePrivateKey(&key, privData, privLen);
+        PRIVATE_KEY_LOCK();
+    }
     if (ret == 0 && rv == CKR_OK)
         ret = wc_MlKemKey_EncodePublicKey(&key, pubData, pubLen);
 
