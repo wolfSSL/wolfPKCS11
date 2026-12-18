@@ -430,7 +430,18 @@ versions may need to update templates or error-handling:
   `CKR_ACTION_PROHIBITED` on `CK_FALSE`).
 - `C_EncapsulateKey`/`C_DecapsulateKey` enforce `CKA_ENCAPSULATE` /
   `CKA_DECAPSULATE` and return `CKR_KEY_FUNCTION_NOT_PERMITTED` when the
-  flag is `CK_FALSE`.
+  flag is `CK_FALSE`. With `CKM_ML_KEM`, a key that is not an ML-KEM key
+  returns `CKR_KEY_TYPE_INCONSISTENT` from `C_EncapsulateKey` and
+  `CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT` from `C_DecapsulateKey`. A
+  `C_DecapsulateKey` key handle that does not resolve or is not a private
+  key returns `CKR_UNWRAPPING_KEY_HANDLE_INVALID`.
+- `C_EncapsulateKey` and `C_DecapsulateKey` set `CKA_ALWAYS_SENSITIVE` and
+  `CKA_NEVER_EXTRACTABLE` of the new key to `CK_FALSE`, as PKCS#11 3.2
+  requires. A `CKA_VALUE_LEN` other than the 32-byte shared secret returns
+  `CKR_TEMPLATE_INCONSISTENT`, and a malformed one
+  `CKR_ATTRIBUTE_VALUE_INVALID`, also from a `C_EncapsulateKey` ciphertext
+  size query. `C_DecapsulateKey` returns `CKR_WRAPPED_KEY_LEN_RANGE` for a
+  ciphertext that is not the length of the key's parameter set.
 - `C_SetAttributeValue` rejects flipping `CKA_COPYABLE` or
   `CKA_DESTROYABLE` from `CK_FALSE` back to `CK_TRUE`, returning
   `CKR_ATTRIBUTE_READ_ONLY` per spec section 4.4.1.
@@ -470,8 +481,8 @@ versions may need to update templates or error-handling:
   `CKR_ATTRIBUTE_TYPE_INVALID`.
 - A key handle that does not resolve returns `CKR_KEY_HANDLE_INVALID`
   instead of `CKR_OBJECT_HANDLE_INVALID` from the operation init functions,
-  `C_DigestKey`, `C_DeriveKey`, `C_EncapsulateKey`, `C_DecapsulateKey` and
-  for the key to wrap in `C_WrapKey`.
+  `C_DigestKey`, `C_DeriveKey`, `C_EncapsulateKey` and for the key to wrap
+  in `C_WrapKey`.
 - A `CK_ULONG`, `CK_BBOOL` or `CK_DATE` attribute of the wrong length in a
   template returns `CKR_ATTRIBUTE_VALUE_INVALID` instead of
   `CKR_BUFFER_TOO_SMALL`. When `C_GetAttributeValue` returns
