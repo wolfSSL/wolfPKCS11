@@ -646,6 +646,60 @@ static int wp11_Stateful_Retire(WP11_Object* o, int storeType, int tokenId,
     return ret;
 }
 
+/* Get ready to store o at objId in a store without a batch. A key that moves
+ * there has its record at the old id overwritten once the new one is written,
+ * so its key record must be the last one stored: *keyLast is set. A record
+ * with no state is made for it when there is none, so a full store refuses
+ * before any record in use is overwritten. */
+int wp11_Stateful_Reserve(WP11_Object* o, int tokenId, int objId, int* keyLast)
+{
+    int ret;
+    int storeType = wp11_Stateful_StoreType(o);
+    byte* rec = NULL;
+    int recLen = 0;
+
+    if (o->statefulHomeId <= 0 || o->statefulHomeId == objId + 1)
+        return 0;
+    *keyLast = 1;
+    if (o->keyData == NULL)
+        return 0;
+
+    ret = wp11_Stateful_ReadStored(storeType, tokenId, objId, &rec, &recLen);
+    XFREE(rec, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    /* A record that can't be read still has room to be written. */
+    if (ret != NOT_AVAILABLE_E)
+        return 0;
+
+    rec = (byte*)XMALLOC((size_t)o->keyDataLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    if (rec == NULL)
+        return MEMORY_E;
+    XMEMSET(rec, 0, (size_t)o->keyDataLen);
+    ret = wp11_Stateful_Write(storeType, tokenId, objId, rec,
+        (word32)o->keyDataLen);
+    XFREE(rec, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    return ret;
+}
+
+/* Take the state of o from its record at objId, so that the record can be
+ * removed and storing o writes it again. Fails when o's last record is not the
+ * one at objId or can't be read. */
+int wp11_Stateful_Detach(WP11_Object* o, int tokenId, int objId)
+{
+    int ret;
+    int adopted = 0;
+
+    if (o->statefulHomeId != objId + 1)
+        return BAD_STATE_E;
+    ret = wp11_Stateful_Adopt(o, wp11_Stateful_StoreType(o), tokenId,
+        &adopted);
+    if (ret == 0)
+        o->statefulHomeId = 0;
+    /* A damaged record has no state to keep, and memory may be behind it. */
+    else if (wp11_Stateful_Damaged(ret))
+        ret = 0;
+    return ret;
+}
+
 /* Records written by a store pass become the keys' last ones once it
  * commits. */
 void wp11_Stateful_StoreDone(WP11_Token* token, int committed)

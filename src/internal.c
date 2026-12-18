@@ -7706,13 +7706,21 @@ static int wp11_Object_Store_Object(WP11_Object* object, int tokenId, int objId)
 static int wp11_Object_Store(WP11_Object* object, int tokenId, int objId)
 {
     int ret = 0;
+    /* Without a batch the object record goes last. An object that replaces one
+     * of another store type needs a new key or value record, which a full
+     * store refuses, and the replaced object's record must still be there. */
+    int keyLast = wp11_storage_atomic();
 
     /* Bind decoded key data to the current policy before writing anything, so
      * a failure leaves the stored record unchanged. */
     if (object->unbound && !object->encoded && wp11_Object_IsEncrypted(object))
         ret = wp11_Object_Encode(object, 0);
+#if defined(WOLFPKCS11_STATEFUL_SIG_PRIVATE) && !defined(WP11_STORE_BATCH)
+    if (ret == 0 && wp11_Stateful_IsKey(object))
+        ret = wp11_Stateful_Reserve(object, tokenId, objId, &keyLast);
+#endif
     /* Open access to key object. */
-    if (ret == 0)
+    if (ret == 0 && keyLast)
         ret = wp11_Object_Store_Object(object, tokenId, objId);
 
     if (ret == 0) {
@@ -7780,6 +7788,8 @@ static int wp11_Object_Store(WP11_Object* object, int tokenId, int objId)
             }
         }
     }
+    if (ret == 0 && !keyLast)
+        ret = wp11_Object_Store_Object(object, tokenId, objId);
 
     return ret;
 }
@@ -8548,9 +8558,10 @@ static int wp11_Object_Unstore(WP11_Object* object, int tokenId, int objId)
         return BAD_FUNC_ARG;
     }
 
-    /* Remove store object */
+    /* Remove store object. A failed store may have left only the other
+     * record. */
     ret = wp11_storage_remove(WOLFPKCS11_STORE_OBJECT, tokenId, objId);
-    if (ret != 0) {
+    if (ret != 0 && ret != NOT_AVAILABLE_E) {
         return ret;
     }
 
@@ -9293,6 +9304,7 @@ static int wp11_Token_Load(WP11_Slot* slot, int tokenId, WP11_Token* token,
         if (ret == 0) {
             /* Set to state of initialized. */
             token->state = WP11_TOKEN_STATE_INITIALIZED;
+            token->storeObjCnt = token->objCnt;
             token->storeSoFailBase = token->soFailedLogin;
             token->storeUserFailBase = token->userFailedLogin;
         }
@@ -9362,6 +9374,58 @@ static int wp11_Token_Load(WP11_Slot* slot, int tokenId, WP11_Token* token,
 #define WP11_STORE_PASS_TOKEN   1   /* Token record and the one object. */
 #define WP11_STORE_PASS_OBJECT  2   /* Only the one object. */
 
+#ifndef WP11_STORE_BATCH
+/**
+ * Store the object a destroy moves into the freed id again, after the first
+ * try failed, in the room of the removed object's key or value record.
+ *
+ * The moved object needs a new record there when the store types differ, and
+ * a full store has no room for one. Not done on the first try, as a reset
+ * before the moved object is stored leaves a token that does not load.
+ *
+ * @param [in]  token    Token object.
+ * @param [in]  tokenId  Id of token.
+ * @param [in]  err      Result of the first try.
+ * @return  0 on success.
+ * @return  Other value when storing fails. The removed object is put back, as
+ *          the stored token still names it.
+ */
+static int wp11_Token_StoreMoved(WP11_Token* token, int tokenId, int err)
+{
+    int ret;
+    WP11_Object* object = token->storeUnstoreObj;
+    WP11_Object* moved = token->storeUnstoreMoved;
+    int id = token->storeUnstoreId;
+    int type = wp11_Object_StoreType(object);
+    int movedType = wp11_Object_StoreType(moved);
+
+    if (type < 0 || movedType < 0 || type == movedType)
+        return err;
+#ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+    /* Its record is only removed when it can be put back. */
+    if (wp11_Stateful_IsKey(object) &&
+            wp11_Stateful_Detach(object, tokenId, id) != 0) {
+        return err;
+    }
+#endif
+    if (wp11_storage_remove(type, tokenId, id) != 0)
+        return err;
+
+    ret = wp11_Object_Store(moved, tokenId, id);
+    if (ret != 0) {
+    #ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+        /* A stateful key whose record at the old id was overwritten has its
+         * only one here. */
+        if (!wp11_Stateful_IsKey(moved) || moved->statefulHomeId != id + 1)
+    #endif
+            (void)wp11_storage_remove(movedType, tokenId, id);
+        (void)wp11_Object_Store(object, tokenId, id);
+    }
+
+    return ret;
+}
+#endif
+
 /**
  * Store a token, or some of its records, to storage.
  *
@@ -9405,15 +9469,24 @@ static int wp11_Token_StorePass(WP11_Token* token, int tokenId, int what,
             ret = wp11_storage_close_write(storage, ret);
             storage = NULL;
         }
+        /* The NV index may be gone. Objects must not take its space. */
+        if (ret != 0)
+            token->storeObjCnt = -1;
     }
 #endif
 
     /* Store the objects */
     object = token->object;
-    for (i = token->objCnt - 1; i >= 0; i--) {
+    for (i = token->objCnt - 1; ret == 0 && i >= 0; i--) {
         if (what == WP11_STORE_PASS_ALL || object == only) {
             /* Write the objects. */
             ret = wp11_Object_Store(object, tokenId, i);
+        #ifndef WP11_STORE_BATCH
+            if (ret != 0 && token->storeUnstorePending &&
+                    object == token->storeUnstoreMoved) {
+                ret = wp11_Token_StoreMoved(token, tokenId, ret);
+            }
+        #endif
             if (ret != 0) {
             #ifdef DEBUG_WOLFPKCS11
                 printf("Failed to store object %d, token %d, ret: %d\n",
@@ -9431,6 +9504,8 @@ static int wp11_Token_StorePass(WP11_Token* token, int tokenId, int what,
     }
 
     if (ret == 0) {
+        /* Not known until written: the store may not keep the old record. */
+        token->storeObjCnt = -1;
         variableSz = token->userPinLen + token->soPinLen +
             (token->objCnt * FIELD_SIZE(WP11_Object, type));
         ret = wp11_storage_open(WOLFPKCS11_STORE_TOKEN, tokenId, 0, variableSz,
@@ -9535,6 +9610,8 @@ static int wp11_Token_StorePass(WP11_Token* token, int tokenId, int what,
         }
 
         ret = wp11_storage_close_write(storage, ret);
+        if (ret == 0)
+            token->storeObjCnt = token->objCnt;
     }
 
     return ret;
@@ -10862,6 +10939,8 @@ int WP11_Slot_TokenReset(WP11_Slot* slot, char* pin, int pinLen, char* label,
     /* Records are named by id, so ids the new token does not reuse would keep
      * the old keys on storage. */
     token->storePurge = 1;
+    /* Storage holds the old token until the new one is stored. */
+    token->storeObjCnt = -1;
     /* A store that changed since the SO PIN was checked refuses the reset. */
     token->storeGen = storeGen;
     token->storeGenKnown = storeGenKnown;
@@ -14520,6 +14599,35 @@ static int wp11_Slot_PubKeyPrepare(WP11_Slot* slot)
 }
 #endif
 
+#if !defined(WOLFPKCS11_NO_STORE) && !defined(WP11_STORE_BATCH)
+/**
+ * Remove the records of an object whose store pass failed as it was added.
+ * Without a batch those written before the failure stay, and can take the
+ * last room a store has. Caller holds the token lock for writing.
+ *
+ * @param  slot    [in]  Slot object, with the object off the token again.
+ * @param  object  [in]  Object that was not added.
+ * @param  id      [in]  Store id the object had.
+ */
+static void wp11_Slot_UndoAdd(WP11_Slot* slot, WP11_Object* object, int id)
+{
+    int ret = 0;
+    WP11_Token* token = &slot->token;
+
+    /* The pass got as far as the token record: put the previous one back. */
+    if (token->storeObjCnt < 0)
+        ret = wp11_Slot_Store(slot, (int)slot->id);
+    /* Records the stored token names are needed to load it. */
+    if (ret == 0 && (token->storeObjCnt < 0 || token->storeObjCnt > id))
+        ret = BAD_STATE_E;
+    if (ret == 0)
+        ret = wp11_Object_Unstore(object, (int)slot->id, id);
+    /* The next pass that commits removes the records instead. */
+    if (ret != 0 && ret != NOT_AVAILABLE_E)
+        token->storePurge = 1;
+}
+#endif
+
 /**
  * Add object to the session or token, once.
  *
@@ -14594,6 +14702,15 @@ static int wp11_Session_AddObjectOnce(WP11_Session* session, int onToken,
         if (ret == 0)
             ret = wp11_Object_Encode(object, 0);
     #endif
+    #if !defined(WOLFPKCS11_NO_STORE) && !defined(WP11_STORE_BATCH)
+        /* After a failed destroy the stored token may still name the records
+         * at the id the new object takes, so store the token without it
+         * first. */
+        if (ret == 0 && (token->storeObjCnt < 0 ||
+                token->storeObjCnt > token->objCnt)) {
+            ret = wp11_Slot_Store(session->slot, (int)session->slotId);
+        }
+    #endif
         if (ret == 0) {
             token->objCnt++;
             object->lock = &token->lock;
@@ -14625,10 +14742,9 @@ static int wp11_Session_AddObjectOnce(WP11_Session* session, int onToken,
                 object->handle = CK_INVALID_HANDLE;
                 object->next = NULL;
                 object->lock = NULL;
-            #ifdef WOLFPKCS11_TPM_STORE
-                /* Best effort: the failed store may have recreated the token
-                 * NV index empty. The original error is returned. */
-                (void)wp11_Slot_Store(session->slot, (int)session->slotId);
+            #ifndef WP11_STORE_BATCH
+                /* Best effort. The original error is returned. */
+                wp11_Slot_UndoAdd(session->slot, object, oldObjCnt);
             #endif
             }
         }
@@ -14852,7 +14968,8 @@ int WP11_Session_RemoveObjectByHandle(WP11_Session* session,
     #ifndef WOLFPKCS11_NO_STORE
         /* Write the moved object under the freed id, and the token record,
          * before removing any record, so a pass that fails leaves the
-         * previous records loadable. */
+         * previous records loadable. Only a store with no room for the moved
+         * object has a record removed first (wp11_Token_StoreMoved). */
         /* The removed object's records go once the pass wrote everything,
          * while no other process can store. */
         token->storeUnstoreObj = object;
