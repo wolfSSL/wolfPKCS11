@@ -9286,6 +9286,10 @@ static int wp11_Token_Load(WP11_Slot* slot, int tokenId, WP11_Token* token,
             object = object->next;
         }
 
+    #ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+        if (ret == 0)
+            wp11_Stateful_DropCopies(token, tokenId);
+    #endif
         if (ret == 0 && pubCopiesLost && wp11_Token_HasPubKeyRecs(token)) {
             WOLFPKCS11_MSG("Token load: public-object key lost, an older "
                            "release rewrote the token record");

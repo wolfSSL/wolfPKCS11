@@ -179,6 +179,9 @@ What this **detects and refuses** (fail-closed):
   first.
 * A stored state that moves backwards, or a record of another key at the key's
   place, while the key is loaded - checked before every signature.
+* Two objects that hold the state of one key, as a power loss during
+  `C_DestroyObject` can leave in a custom store or the TPM store - found when
+  the token loads, and only the object whose state is further on signs.
 
 Several processes can sign with the same key in one token directory. With the
 default file store, each signature takes a lock on the token directory and

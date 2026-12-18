@@ -44,6 +44,7 @@
 
 WP11_LOCAL int wp11_Stateful_IsKey(WP11_Object* object);
 WP11_LOCAL int wp11_Stateful_OnDevice(WP11_Object* object);
+WP11_LOCAL void wp11_Stateful_DropCopies(WP11_Token* token, int tokenId);
 WP11_LOCAL void wp11_Stateful_StoreDone(WP11_Token* token, int committed);
 /* Re-seal the stored state of a key under newKey; *keyData is NULL when the
  * key has no sealed state. */

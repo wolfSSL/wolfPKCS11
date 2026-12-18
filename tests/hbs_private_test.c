@@ -2688,6 +2688,95 @@ static CK_RV sign_leaves(CK_BYTE* id, CK_ULONG idLen, int count, int fd,
     return ret;
 }
 
+/* With one key's record under two objects, A and B, only one of them signs,
+ * also after the token is loaded again. The records are the same, so that B,
+ * the newest object, signs, or A's is the one that is further on. */
+static CK_RV test_copied_record_signs_once(int newerA)
+{
+    CK_RV ret;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE, priv = CK_INVALID_HANDLE;
+    CK_BYTE idA[] = "hss-copied-a";
+    CK_BYTE idB[] = "hss-copied-b";
+    char pathA[512];
+    char pathB[512];
+    static CK_BYTE recA[4096];
+    static CK_BYTE recB[4096];
+    size_t lenA = 0;
+    size_t lenB = 0;
+    unsigned long leaf;
+    unsigned long want = 0;
+    int i;
+    DIR* d;
+    struct dirent* e;
+    const char* prefix = "wp11_hsskey_priv_";
+
+    printf("  one key's record under two objects signs once%s...\n",
+        newerA ? " (copy is newer)" : "");
+    pathA[0] = pathB[0] = '\0';
+    ret = fresh_token(&session);
+    if (ret == CKR_OK) {
+        ret = gen_hss_key(session, hssLevels, hssLmsType, hssLmotsType,
+            idA, sizeof(idA) - 1, &pub, &priv);
+        CHECK_CKR(ret, "keygen A");
+    }
+    if (ret == CKR_OK)
+        ret = find_key_record(pathA, sizeof(pathA));
+    if (ret == CKR_OK) {
+        ret = gen_hss_key(session, hssLevels, hssLmsType, hssLmotsType,
+            idB, sizeof(idB) - 1, &pub, &priv);
+        CHECK_CKR(ret, "keygen B");
+    }
+    close_session(session);
+    pkcs11_final();
+    if (ret == CKR_OK && (d = opendir(storeDir)) != NULL) {
+        while ((e = readdir(d)) != NULL) {
+            if (strncmp(e->d_name, prefix, strlen(prefix)) == 0 &&
+                    strcmp(strrchr(pathA, '/') + 1, e->d_name) != 0) {
+                snprintf(pathB, sizeof(pathB), "%s/%s", storeDir, e->d_name);
+            }
+        }
+        closedir(d);
+    }
+    if (ret == CKR_OK && pathB[0] == '\0')
+        ret = CKR_GENERAL_ERROR;
+    if (ret == CKR_OK)
+        ret = read_file(pathB, recB, sizeof(recB), &lenB);
+    if (ret == CKR_OK && newerA) {
+        ret = sign_leaves(idB, sizeof(idB) - 1, 1, -1, &want);
+        want++;
+    }
+    if (ret == CKR_OK)
+        ret = read_file(pathB, recA, sizeof(recA), &lenA);
+    if (ret == CKR_OK)
+        ret = write_file(pathA, recA, lenA);
+    if (ret == CKR_OK)
+        ret = write_file(pathB, recB, lenB);
+
+    for (i = 0; ret == CKR_OK && i < 2; i++, want++) {
+        ret = sign_leaves(newerA ? idA : idB, sizeof(idA) - 1, 1, -1, &leaf);
+        CHECK_CKR(ret, "sign with the key kept");
+        if (ret == CKR_OK && leaf != want) {
+            fprintf(stderr, "\nSigned with leaf %lu, not %lu - FAIL\n", leaf,
+                want);
+            ret = CKR_GENERAL_ERROR;
+        }
+        if (ret == CKR_OK)
+            ret = reopen_token(&session);
+        if (ret == CKR_OK) {
+            ret = find_by_id(session, CKO_PRIVATE_KEY, newerA ? idB : idA,
+                sizeof(idA) - 1, &priv);
+        }
+        if (ret == CKR_OK) {
+            ret = sign_expect(session, priv, CKR_DEVICE_ERROR,
+                "sign with the other object");
+        }
+        close_session(session);
+        pkcs11_final();
+    }
+    return ret;
+}
+
 /* Two processes signing with one key never share a leaf. */
 static CK_RV test_two_process_signing(void)
 {
@@ -6611,6 +6700,10 @@ static CK_RV run_all(void)
         ret = test_rollback_refused();
     if (ret == CKR_OK)
         ret = test_moved_record_refused();
+    if (ret == CKR_OK)
+        ret = test_copied_record_signs_once(0);
+    if (ret == CKR_OK)
+        ret = test_copied_record_signs_once(1);
     if (ret == CKR_OK)
         ret = test_two_process_signing();
     if (ret == CKR_OK)
