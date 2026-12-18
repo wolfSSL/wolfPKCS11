@@ -2485,6 +2485,7 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
     CK_ULONG secretTmplCnt = sizeof(secretTmpl) / sizeof(*secretTmpl);
     CK_OBJECT_HANDLE encapKey = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE decapKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE badKey = CK_INVALID_HANDLE;
     CK_BYTE* ciphertext = NULL;
     CK_ULONG ctLen = 0;
     CK_BYTE ss1[64];
@@ -2511,8 +2512,9 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
                                             &encapKey);
         CHECK_CKR(ret, "ML-KEM Encapsulate size query");
     }
+    /* One spare byte for the long ciphertext case. */
     if (ret == CKR_OK) {
-        ciphertext = (CK_BYTE*)malloc(ctLen);
+        ciphertext = (CK_BYTE*)malloc(ctLen + 1);
         if (ciphertext == NULL)
             ret = CKR_HOST_MEMORY;
     }
@@ -2556,6 +2558,30 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
         CHECK_COND(ss1Len == ss2Len && XMEMCMP(ss1, ss2, ss1Len) != 0,
                    ret, "ML-KEM Shared secrets must differ for wrong key");
     }
+    /* A ciphertext one byte short or long is refused and creates no key. */
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &mech, privA, secretTmpl,
+                                            secretTmplCnt, ciphertext,
+                                            ctLen - 1, &badKey);
+        CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_LEN_RANGE,
+                       "ML-KEM Decapsulate short ciphertext");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(badKey == CK_INVALID_HANDLE, ret,
+                   "No key for a short ciphertext");
+    }
+    if (ret == CKR_OK) {
+        ciphertext[ctLen] = 0;
+        ret = funcListExt->C_DecapsulateKey(session, &mech, privA, secretTmpl,
+                                            secretTmplCnt, ciphertext,
+                                            ctLen + 1, &badKey);
+        CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_LEN_RANGE,
+                       "ML-KEM Decapsulate long ciphertext");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(badKey == CK_INVALID_HANDLE, ret,
+                   "No key for a long ciphertext");
+    }
 
     if (ciphertext != NULL)
         free(ciphertext);
@@ -2563,6 +2589,8 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
         funcList->C_DestroyObject(session, encapKey);
     if (decapKey != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, decapKey);
+    if (badKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, badKey);
     if (privA != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, privA);
     if (pubA != CK_INVALID_HANDLE)

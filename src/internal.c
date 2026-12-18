@@ -22607,6 +22607,10 @@ int WP11_MlKem_Encapsulate(WP11_Object* pub, unsigned char** sharedSecret,
  * @param  pCiphertext     [in]   Ciphertext buffer.
  * @param  ulCiphertextLen [in]   Length of ciphertext in bytes.
  * @return  0 on success.
+ * @return  CKR_KEY_TYPE_INCONSISTENT when the key is not an ML-KEM key.
+ * @return  CKR_KEY_FUNCTION_NOT_PERMITTED when the key may not decapsulate.
+ * @return  CKR_WRAPPED_KEY_LEN_RANGE when the ciphertext is not the length
+ *          of the key's parameter set.
  * @return  -ve on failure.
  */
 int WP11_MlKem_Decapsulate(WP11_Object* priv, unsigned char** sharedSecret,
@@ -22615,6 +22619,7 @@ int WP11_MlKem_Decapsulate(WP11_Object* priv, unsigned char** sharedSecret,
 {
     int ret;
     MlKemKey* mlKemKey;
+    word32 ctLen = 0;
 
     *sharedSecret = NULL;
 
@@ -22628,6 +22633,10 @@ int WP11_MlKem_Decapsulate(WP11_Object* priv, unsigned char** sharedSecret,
 
     mlKemKey = priv->data.mlKemKey;
     ret = wp11_Object_KeyStateLocked(priv);
+    if (ret == 0)
+        ret = wc_MlKemKey_CipherTextSize(mlKemKey, &ctLen);
+    if (ret == 0 && ulCiphertextLen != ctLen)
+        ret = CKR_WRAPPED_KEY_LEN_RANGE;
     if (ret == 0)
         ret = wc_MlKemKey_SharedSecretSize(mlKemKey, ssLen);
     if (ret == 0) {

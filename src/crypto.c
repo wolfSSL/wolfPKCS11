@@ -14623,8 +14623,6 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
             rv = CheckKemValueLen(pTemplate, ulAttributeCount);
             if (rv != CKR_OK)
                 return rv;
-            if (!CK_ULONG_FITS_WORD32(ulCiphertextLen))
-                return CKR_ARGUMENTS_BAD;
             ret = WP11_MlKem_Decapsulate(privObj, &derivedKey, &keyLen,
                                          pCiphertext, ulCiphertextLen);
             if (ret < 0)
