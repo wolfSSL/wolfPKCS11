@@ -3009,12 +3009,12 @@ static CK_RV test_mlkem_initial_states(void* args)
     CK_ULONG ctLen = 0;
     CK_BBOOL encapSensitive = CK_FALSE;
     CK_BBOOL encapExtractable = CK_TRUE;
-    CK_BBOOL encapAlwaysSensitive = CK_FALSE;
-    CK_BBOOL encapNeverExtractable = CK_FALSE;
+    CK_BBOOL encapAlwaysSensitive = CK_TRUE;
+    CK_BBOOL encapNeverExtractable = CK_TRUE;
     CK_BBOOL decapSensitive = CK_FALSE;
     CK_BBOOL decapExtractable = CK_TRUE;
-    CK_BBOOL decapAlwaysSensitive = CK_FALSE;
-    CK_BBOOL decapNeverExtractable = CK_FALSE;
+    CK_BBOOL decapAlwaysSensitive = CK_TRUE;
+    CK_BBOOL decapNeverExtractable = CK_TRUE;
     CK_ATTRIBUTE encapAttr[] = {
         { CKA_SENSITIVE,         &encapSensitive,         sizeof(encapSensitive) },
         { CKA_EXTRACTABLE,       &encapExtractable,       sizeof(encapExtractable) },
@@ -3071,15 +3071,15 @@ static CK_RV test_mlkem_initial_states(void* args)
     if (ret == CKR_OK) {
         CHECK_COND(encapSensitive == CK_TRUE &&
                    encapExtractable == CK_FALSE &&
-                   encapAlwaysSensitive == CK_TRUE &&
-                   encapNeverExtractable == CK_TRUE, ret,
+                   encapAlwaysSensitive == CK_FALSE &&
+                   encapNeverExtractable == CK_FALSE, ret,
                    "ML-KEM Encap key initial states");
     }
     if (ret == CKR_OK) {
         CHECK_COND(decapSensitive == CK_TRUE &&
                    decapExtractable == CK_FALSE &&
-                   decapAlwaysSensitive == CK_TRUE &&
-                   decapNeverExtractable == CK_TRUE, ret,
+                   decapAlwaysSensitive == CK_FALSE &&
+                   decapNeverExtractable == CK_FALSE, ret,
                    "ML-KEM Decap key initial states");
     }
 

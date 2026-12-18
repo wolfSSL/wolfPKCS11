@@ -14474,8 +14474,6 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
             if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
             if (rv == CKR_OK)
-                rv = SetInitialStates(secretObj);
-            if (rv == CKR_OK)
                 rv = AddObject(session, secretObj, pTemplate, ulAttributeCount,
                                phKey);
         }
@@ -14617,8 +14615,6 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
                                            secretKeyLen);
             if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
-            if (rv == CKR_OK)
-                rv = SetInitialStates(secretObj);
             if (rv == CKR_OK)
                 rv = AddObject(session, secretObj, pTemplate, ulAttributeCount,
                                phKey);
