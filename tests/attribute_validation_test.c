@@ -224,6 +224,28 @@ static void test_get_attr_count_range(CK_SESSION_HANDLE session)
     destroy_obj(session, &obj);
 }
 
+static void test_copy_attr_count_range(CK_SESSION_HANDLE session)
+{
+    CK_RV rv;
+    CK_OBJECT_HANDLE obj = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+    CK_ATTRIBUTE copyTmpl[] = {
+        { CKA_LABEL, (void*)newLabel, sizeof(newLabel) - 1 },
+    };
+
+    rv = create_data_object(session, &obj);
+    CHECK_RV(rv, "create data object", CKR_OK);
+    if (rv != CKR_OK)
+        return;
+
+    rv = funcList->C_CopyObject(session, obj, copyTmpl, (CK_ULONG)INT_MAX + 1,
+                                &copy);
+    CHECK_RV(rv, "copy object with oversized count", CKR_ARGUMENTS_BAD);
+
+    destroy_obj(session, &copy);
+    destroy_obj(session, &obj);
+}
+
 /* A large result array returns the matching objects rather than none. */
 static void test_find_objects_large_max(CK_SESSION_HANDLE session)
 {
@@ -986,6 +1008,7 @@ static int run_test(void)
         test_token_attr_is_bool(session);
         test_set_attr_count_range(session);
         test_get_attr_count_range(session);
+        test_copy_attr_count_range(session);
         test_find_objects_large_max(session);
         test_copy_only_attrs_read_only(session);
 #ifndef NO_AES

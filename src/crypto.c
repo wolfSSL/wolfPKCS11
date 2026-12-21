@@ -3022,7 +3022,8 @@ static CK_RV CheckCopyTemplate(WP11_Object* copy, CK_ATTRIBUTE_PTR pTemplate,
  * @param  phNewObject   [out]  Handle of object created.
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
- *          CKR_ARGUMENTS_BAD when pTemplate or phNewObject is NULL.
+ *          CKR_ARGUMENTS_BAD when pTemplate or phNewObject is NULL, or ulCount
+ *          is more than INT_MAX.
  *          CKR_SESSION_READ_ONLY when the session cannot create objects.
  *          CKR_OBJECT_HANDLE_INVALID when handle is not to a valid object.
  *          CKR_TEMPLATE_INCOMPLETE when CKA_KEY_TYPE is missing.
@@ -3076,7 +3077,7 @@ static CK_RV wp11_C_CopyObject(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_CopyObject", rv);
         return rv;
     }
-    if (pTemplate == NULL && ulCount > 0) {
+    if ((pTemplate == NULL && ulCount > 0) || ulCount > (CK_ULONG)INT_MAX) {
         rv = CKR_ARGUMENTS_BAD;
         WOLFPKCS11_LEAVE("C_CopyObject", rv);
         return rv;
