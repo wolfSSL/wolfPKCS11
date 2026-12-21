@@ -426,6 +426,14 @@ versions may need to update templates or error-handling:
   used to truncate the derived value.
 - `C_CopyObject` enforces `CKA_COPYABLE` (returns `CKR_ACTION_PROHIBITED`
   on `CK_FALSE`).
+- `C_CopyObject` returns `CKR_ATTRIBUTE_READ_ONLY` when the template of a copy
+  of a `CKA_MODIFIABLE=CK_FALSE` object turns on a key usage attribute, such as
+  `CKA_DECRYPT` or `CKA_UNWRAP`, or sets `CKA_MODIFIABLE` to `CK_TRUE`.
+  PKCS#11 leaves this to the token. To fix the permitted usages of a key, such
+  as a trusted wrapping key, set both `CKA_MODIFIABLE` and `CKA_COPYABLE` to
+  `CK_FALSE`, as PKCS#11 section 4.4 describes.
+- `C_CopyObject` returns `CKR_TEMPLATE_INCONSISTENT` when the template sets
+  `CKA_PRIVATE` to `CK_FALSE` for a private object.
 - `C_DestroyObject` enforces `CKA_DESTROYABLE` (returns
   `CKR_ACTION_PROHIBITED` on `CK_FALSE`).
 - `C_EncapsulateKey`/`C_DecapsulateKey` enforce `CKA_ENCAPSULATE` /

@@ -1817,9 +1817,8 @@ static CK_RV SetAttributeValue(WP11_Session* session, WP11_Object* obj,
     /* CKA_MODIFIABLE enforcement (Fenrir 1343) lives in C_SetAttributeValue,
      * not this shared helper - C_CopyObject also funnels through here with
      * newObject=FALSE after the new object has just inherited the source
-     * object's modifiable flag via WP11_Object_Copy, and copy semantics are
-     * governed by CKA_COPYABLE (already checked separately), not
-     * CKA_MODIFIABLE. */
+     * object's modifiable flag via WP11_Object_Copy. What a copy may change is
+     * checked by CheckCopyTemplate. */
 
     rv = CheckAttributes(pTemplate, ulCount, 1);
     if (rv != CKR_OK)
@@ -2951,6 +2950,68 @@ CK_RV C_CreateObject(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate,
     return rv;
 }
 
+/* Attributes that let a key be used for an operation. */
+static int IsKeyUsageAttr(CK_ATTRIBUTE_TYPE type)
+{
+    switch (type) {
+        case CKA_ENCRYPT:
+        case CKA_DECRYPT:
+        case CKA_SIGN:
+        case CKA_SIGN_RECOVER:
+        case CKA_VERIFY:
+        case CKA_VERIFY_RECOVER:
+        case CKA_WRAP:
+        case CKA_UNWRAP:
+        case CKA_DERIVE:
+        case CKA_ENCAPSULATE:
+        case CKA_DECAPSULATE:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+/* Check a C_CopyObject template against the copy before it is applied, while
+ * the copy still has the source's attributes. PKCS#11 v3.1 sec 4.1.3 allows
+ * these changes but lets a token refuse them. A copy of a private object stays
+ * private, and a copy of a CKA_MODIFIABLE=CK_FALSE key gains no new use and
+ * stays unmodifiable. Malformed values are left for CheckAttributes to
+ * report. */
+static CK_RV CheckCopyTemplate(WP11_Object* copy, CK_ATTRIBUTE_PTR pTemplate,
+                               CK_ULONG ulCount)
+{
+    CK_ATTRIBUTE* attr;
+    CK_ULONG i;
+    CK_BBOOL cur;
+    CK_BBOOL val;
+    CK_ULONG curLen;
+    int locked = !WP11_Object_IsModifiable(copy);
+
+    for (i = 0; i < ulCount; i++) {
+        attr = &pTemplate[i];
+        if (attr->type != CKA_PRIVATE && (!locked ||
+                (attr->type != CKA_MODIFIABLE &&
+                 !IsKeyUsageAttr(attr->type)))) {
+            continue;
+        }
+        if (attr->pValue == NULL || attr->ulValueLen != sizeof(CK_BBOOL))
+            continue;
+        val = *(CK_BBOOL*)attr->pValue;
+        curLen = sizeof(cur);
+        if (WP11_Object_GetAttr(copy, attr->type, &cur, &curLen) != 0)
+            return CKR_FUNCTION_FAILED;
+        if (attr->type == CKA_PRIVATE) {
+            if (cur == CK_TRUE && val == CK_FALSE)
+                return CKR_TEMPLATE_INCONSISTENT;
+        }
+        else if (cur == CK_FALSE && val == CK_TRUE) {
+            return CKR_ATTRIBUTE_READ_ONLY;
+        }
+    }
+
+    return CKR_OK;
+}
+
 /**
  * Copy the object in the session or on the token associated with the session.
  *
@@ -2967,6 +3028,10 @@ CK_RV C_CreateObject(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate,
  *          CKR_TEMPLATE_INCOMPLETE when CKA_KEY_TYPE is missing.
  *          CKR_ATTRIBUTE_VALUE_INVALID when an attribute has invalid value or
  *          length.
+ *          CKR_ATTRIBUTE_READ_ONLY when the template changes an attribute that
+ *          is read-only, or gives a CKA_MODIFIABLE=CK_FALSE key a new use.
+ *          CKR_TEMPLATE_INCONSISTENT when the template makes a private object
+ *          public.
  *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
  *          CKR_FUNCTION_FAILED when creating the object fails.
  *          CK_UNAVAILABLE_INFORMATION when an attribute type is not supported.
@@ -3123,8 +3188,11 @@ static CK_RV wp11_C_CopyObject(CK_SESSION_HANDLE hSession,
     }
 
     if (pTemplate != NULL) {
-        rv = SetAttributeValue(session, newObj, pTemplate, ulCount, CK_FALSE,
-                               NULL);
+        rv = CheckCopyTemplate(newObj, pTemplate, ulCount);
+        if (rv == CKR_OK) {
+            rv = SetAttributeValue(session, newObj, pTemplate, ulCount,
+                                   CK_FALSE, NULL);
+        }
         if (rv != CKR_OK) {
             WP11_Object_Free(newObj);
             return rv;
@@ -3612,7 +3680,7 @@ static CK_RV wp11_C_SetAttributeValue(CK_SESSION_HANDLE hSession,
             rv = CKR_SESSION_READ_ONLY;
             break;
         }
-        /* PKCS#11 v2.40 4.4.1; C_CopyObject goes by CKA_COPYABLE instead. */
+        /* PKCS#11 v2.40 4.4.1; C_CopyObject has CheckCopyTemplate instead. */
         if (!WP11_Object_IsModifiable(obj)) {
             rv = CKR_ACTION_PROHIBITED;
             break;

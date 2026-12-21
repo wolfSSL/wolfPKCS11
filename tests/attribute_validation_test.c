@@ -313,6 +313,136 @@ static void test_copy_only_attrs_read_only(CK_SESSION_HANDLE session)
 }
 
 #ifndef NO_AES
+/* Copy a key with one boolean attribute turned on. */
+static CK_RV copy_with_true(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE key,
+                            CK_ATTRIBUTE_TYPE type)
+{
+    CK_RV rv;
+    CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+    CK_ATTRIBUTE tmpl[1];
+
+    tmpl[0].type = type;
+    tmpl[0].pValue = &ckTrue;
+    tmpl[0].ulValueLen = sizeof(ckTrue);
+    rv = funcList->C_CopyObject(session, key, tmpl, 1, &copy);
+    destroy_obj(session, &copy);
+    return rv;
+}
+
+/* A copy of a CKA_MODIFIABLE=CK_FALSE key can not be given a use the key does
+ * not have, nor become modifiable. Other changes are still allowed. */
+static void test_copy_locked_key(CK_SESSION_HANDLE session)
+{
+    CK_RV rv;
+    CK_OBJECT_CLASS keyClass = CKO_SECRET_KEY;
+    CK_KEY_TYPE keyType = CKK_AES;
+    CK_BBOOL modifiable = CK_FALSE;
+    CK_OBJECT_HANDLE locked = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE unlocked = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+    byte keyData[16];
+    CK_ATTRIBUTE keyTmpl[] = {
+        { CKA_CLASS,       &keyClass,   sizeof(keyClass)   },
+        { CKA_KEY_TYPE,    &keyType,    sizeof(keyType)    },
+        { CKA_TOKEN,       &ckFalse,    sizeof(ckFalse)    },
+        { CKA_PRIVATE,     &ckFalse,    sizeof(ckFalse)    },
+        { CKA_EXTRACTABLE, &ckTrue,     sizeof(ckTrue)     },
+        { CKA_VALUE,       keyData,     sizeof(keyData)    },
+        { CKA_WRAP,        &ckTrue,     sizeof(ckTrue)     },
+        { CKA_UNWRAP,      &ckFalse,    sizeof(ckFalse)    },
+        { CKA_ENCRYPT,     &ckFalse,    sizeof(ckFalse)    },
+        { CKA_DECRYPT,     &ckFalse,    sizeof(ckFalse)    },
+        { CKA_SIGN,        &ckFalse,    sizeof(ckFalse)    },
+        { CKA_VERIFY,      &ckFalse,    sizeof(ckFalse)    },
+        { CKA_DERIVE,      &ckFalse,    sizeof(ckFalse)    },
+        { CKA_MODIFIABLE,  &modifiable, sizeof(modifiable) },
+    };
+    CK_ULONG keyCnt = sizeof(keyTmpl) / sizeof(*keyTmpl);
+    static const struct {
+        CK_ATTRIBUTE_TYPE type;
+        const char* name;
+    } uses[] = {
+        { CKA_ENCRYPT, "copy locked key with CKA_ENCRYPT" },
+        { CKA_DECRYPT, "copy locked key with CKA_DECRYPT" },
+        { CKA_SIGN,    "copy locked key with CKA_SIGN"    },
+        { CKA_VERIFY,  "copy locked key with CKA_VERIFY"  },
+        { CKA_UNWRAP,  "copy locked key with CKA_UNWRAP"  },
+        { CKA_DERIVE,  "copy locked key with CKA_DERIVE"  },
+        { CKA_SIGN_RECOVER,   "copy locked key with CKA_SIGN_RECOVER"   },
+        { CKA_VERIFY_RECOVER, "copy locked key with CKA_VERIFY_RECOVER" },
+        { CKA_ENCAPSULATE,    "copy locked key with CKA_ENCAPSULATE"    },
+        { CKA_DECAPSULATE,    "copy locked key with CKA_DECAPSULATE"    },
+        { CKA_MODIFIABLE,     "copy locked key with CKA_MODIFIABLE"     },
+    };
+    /* The last value would win if only the first were checked. */
+    CK_ATTRIBUTE twiceTmpl[] = {
+        { CKA_DECRYPT, &ckFalse, sizeof(ckFalse) },
+        { CKA_DECRYPT, &ckTrue,  sizeof(ckTrue)  },
+    };
+    CK_ATTRIBUTE badBool[] = { { CKA_DECRYPT, NULL, sizeof(CK_BBOOL) } };
+    CK_ATTRIBUTE allowed[] = {
+        { CKA_LABEL,       (void*)newLabel, sizeof(newLabel) - 1 },
+        { CKA_WRAP,        &ckTrue,         sizeof(ckTrue)       },
+        { CKA_DECRYPT,     &ckFalse,        sizeof(ckFalse)      },
+        { CKA_MODIFIABLE,  &ckFalse,        sizeof(ckFalse)      },
+        { CKA_EXTRACTABLE, &ckFalse,        sizeof(ckFalse)      },
+    };
+    CK_ATTRIBUTE dropWrap[] = { { CKA_WRAP, &ckFalse, sizeof(ckFalse) } };
+    int i;
+
+    XMEMSET(keyData, 0x24, sizeof(keyData));
+    rv = funcList->C_CreateObject(session, keyTmpl, keyCnt, &locked);
+    CHECK_RV(rv, "create locked wrap-only key", CKR_OK);
+    if (rv == CKR_OK) {
+        for (i = 0; i < (int)(sizeof(uses) / sizeof(*uses)); i++) {
+            rv = copy_with_true(session, locked, uses[i].type);
+            CHECK_RV(rv, uses[i].name, CKR_ATTRIBUTE_READ_ONLY);
+        }
+        rv = funcList->C_CopyObject(session, locked, twiceTmpl, 2, &copy);
+        CHECK_RV(rv, "copy locked key with CKA_DECRYPT, repeated attribute",
+                 CKR_ATTRIBUTE_READ_ONLY);
+        destroy_obj(session, &copy);
+        rv = funcList->C_CopyObject(session, locked, badBool, 1, &copy);
+        CHECK_RV(rv, "copy locked key with CKA_DECRYPT and no value",
+                 CKR_ATTRIBUTE_VALUE_INVALID);
+        destroy_obj(session, &copy);
+
+        rv = funcList->C_CopyObject(session, locked, NULL, 0, &copy);
+        CHECK_RV(rv, "copy locked key unchanged", CKR_OK);
+        if (rv == CKR_OK) {
+            expect_bool(session, copy, CKA_MODIFIABLE, CK_FALSE,
+                        "copy of locked key is locked");
+        }
+        destroy_obj(session, &copy);
+        rv = funcList->C_CopyObject(session, locked, allowed,
+                                    sizeof(allowed) / sizeof(*allowed), &copy);
+        CHECK_RV(rv, "copy locked key with allowed changes", CKR_OK);
+        if (rv == CKR_OK) {
+            expect_label(session, copy, newLabel, sizeof(newLabel) - 1,
+                         "copy of locked key has new label");
+            expect_bool(session, copy, CKA_DECRYPT, CK_FALSE,
+                        "copy of locked key has CKA_DECRYPT false");
+        }
+        destroy_obj(session, &copy);
+        rv = funcList->C_CopyObject(session, locked, dropWrap, 1, &copy);
+        CHECK_RV(rv, "copy locked key without CKA_WRAP", CKR_OK);
+        destroy_obj(session, &copy);
+    }
+    destroy_obj(session, &locked);
+
+    /* PKCS#11 allows new uses in a copy of a modifiable key. */
+    modifiable = CK_TRUE;
+    rv = funcList->C_CreateObject(session, keyTmpl, keyCnt, &unlocked);
+    CHECK_RV(rv, "create modifiable wrap-only key", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_RV(copy_with_true(session, unlocked, CKA_DECRYPT),
+                 "copy modifiable key with CKA_DECRYPT", CKR_OK);
+    }
+    destroy_obj(session, &unlocked);
+}
+#endif
+
+#ifndef NO_AES
 /* CKA_ALWAYS_SENSITIVE and CKA_NEVER_EXTRACTABLE are derived by the token and
  * cannot be supplied when a key is created or generated. */
 static void test_derived_attrs_not_settable_at_create(CK_SESSION_HANDLE session)
@@ -859,6 +989,7 @@ static int run_test(void)
         test_find_objects_large_max(session);
         test_copy_only_attrs_read_only(session);
 #ifndef NO_AES
+        test_copy_locked_key(session);
         test_derived_attrs_not_settable_at_create(session);
         test_create_class_consistent(session);
         test_rejected_update_is_atomic(session);
