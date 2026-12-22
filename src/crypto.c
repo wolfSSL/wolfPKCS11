@@ -35,6 +35,9 @@
 
 #include <wolfpkcs11/pkcs11.h>
 #include <wolfpkcs11/internal.h>
+#ifdef WOLFPKCS11_MLKEM
+#include <wolfssl/wolfcrypt/wc_mlkem.h>
+#endif
 
 #include <limits.h>
 
@@ -14372,6 +14375,28 @@ CK_RV C_MessageVerifyFinal(CK_SESSION_HANDLE hSession)
 
 #if defined (WOLFPKCS11_PKCS11_V3_2)
 
+#ifdef WOLFPKCS11_MLKEM
+/* The new key is the whole shared secret, as CKM_ML_KEM defines no KDF. */
+static CK_RV CheckKemValueLen(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount)
+{
+    CK_ULONG i;
+    CK_ULONG len;
+
+    for (i = 0; i < ulCount; i++) {
+        if (pTemplate[i].type != CKA_VALUE_LEN)
+            continue;
+        if (pTemplate[i].pValue == NULL ||
+                pTemplate[i].ulValueLen != sizeof(CK_ULONG)) {
+            return CKR_ATTRIBUTE_VALUE_INVALID;
+        }
+        XMEMCPY(&len, pTemplate[i].pValue, sizeof(CK_ULONG));
+        if (len != WC_ML_KEM_SS_SZ)
+            return CKR_TEMPLATE_INCONSISTENT;
+    }
+    return CKR_OK;
+}
+#endif
+
 static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                                    CK_MECHANISM_PTR pMechanism,
                                    CK_OBJECT_HANDLE hPublicKey,
@@ -14409,11 +14434,6 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
     if (WP11_Object_GetClass(pubObj) != CKO_PUBLIC_KEY)
         return CKR_KEY_HANDLE_INVALID;
 
-    ret = CheckOpSupportedRv(pubObj, CKA_ENCAPSULATE,
-                             CKR_KEY_FUNCTION_NOT_PERMITTED);
-    if (ret != CKR_OK)
-        return (CK_RV)ret;
-
     /* Only require R/W session for token objects */
     if (!WP11_Session_IsRW(session)) {
         CK_ATTRIBUTE* tokenAttr = NULL;
@@ -14446,6 +14466,14 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                 pMechanism->ulParameterLen != 0) {
                 return CKR_MECHANISM_PARAM_INVALID;
             }
+            if (WP11_Object_GetType(pubObj) != CKK_ML_KEM)
+                return CKR_KEY_TYPE_INCONSISTENT;
+            rv = (CK_RV)CheckOpSupportedRv(pubObj, CKA_ENCAPSULATE,
+                                           CKR_KEY_FUNCTION_NOT_PERMITTED);
+            if (rv == CKR_OK)
+                rv = CheckKemValueLen(pTemplate, ulAttributeCount);
+            if (rv != CKR_OK)
+                return rv;
             ret = WP11_MlKem_Encapsulate(pubObj, &derivedKey, &keyLen,
                                          pCiphertext, pulCiphertextLen);
             if (ret < 0)
@@ -14473,8 +14501,6 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                                            secretKeyLen);
             if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
-            if (rv == CKR_OK)
-                rv = SetInitialStates(secretObj);
             if (rv == CKR_OK)
                 rv = AddObject(session, secretObj, pTemplate, ulAttributeCount,
                                phKey);
@@ -14553,14 +14579,9 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
 
     ret = WP11_Object_Find(session, hPrivateKey, &privObj);
     if (ret != 0)
-        return CKR_KEY_HANDLE_INVALID;
+        return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
     if (WP11_Object_GetClass(privObj) != CKO_PRIVATE_KEY)
-        return CKR_KEY_HANDLE_INVALID;
-
-    ret = CheckOpSupportedRv(privObj, CKA_DECAPSULATE,
-                             CKR_KEY_FUNCTION_NOT_PERMITTED);
-    if (ret != CKR_OK)
-        return (CK_RV)ret;
+        return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
 
     /* Only require R/W session for token objects */
     if (!WP11_Session_IsRW(session)) {
@@ -14594,8 +14615,14 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
                 pMechanism->ulParameterLen != 0) {
                 return CKR_MECHANISM_PARAM_INVALID;
             }
-            if (!CK_ULONG_FITS_WORD32(ulCiphertextLen))
-                return CKR_ARGUMENTS_BAD;
+            if (WP11_Object_GetType(privObj) != CKK_ML_KEM)
+                return CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT;
+            rv = (CK_RV)CheckOpSupportedRv(privObj, CKA_DECAPSULATE,
+                                           CKR_KEY_FUNCTION_NOT_PERMITTED);
+            if (rv == CKR_OK)
+                rv = CheckKemValueLen(pTemplate, ulAttributeCount);
+            if (rv != CKR_OK)
+                return rv;
             ret = WP11_MlKem_Decapsulate(privObj, &derivedKey, &keyLen,
                                          pCiphertext, ulCiphertextLen);
             if (ret < 0)
@@ -14617,8 +14644,6 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
                                            secretKeyLen);
             if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
-            if (rv == CKR_OK)
-                rv = SetInitialStates(secretObj);
             if (rv == CKR_OK)
                 rv = AddObject(session, secretObj, pTemplate, ulAttributeCount,
                                phKey);

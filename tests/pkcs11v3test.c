@@ -28,14 +28,14 @@
 #endif
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/misc.h>
-#ifdef WOLFPKCS11_MLKEM
-    #include <wolfssl/wolfcrypt/wc_mlkem.h>
-#endif
 
 #ifndef WOLFPKCS11_USER_SETTINGS
     #include <wolfpkcs11/options.h>
 #endif
 #include <wolfpkcs11/pkcs11.h>
+#ifdef WOLFPKCS11_MLKEM
+    #include <wolfssl/wolfcrypt/wc_mlkem.h>
+#endif
 
 #ifndef HAVE_PKCS11_STATIC
 #include <dlfcn.h>
@@ -2485,6 +2485,7 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
     CK_ULONG secretTmplCnt = sizeof(secretTmpl) / sizeof(*secretTmpl);
     CK_OBJECT_HANDLE encapKey = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE decapKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE badKey = CK_INVALID_HANDLE;
     CK_BYTE* ciphertext = NULL;
     CK_ULONG ctLen = 0;
     CK_BYTE ss1[64];
@@ -2511,8 +2512,9 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
                                             &encapKey);
         CHECK_CKR(ret, "ML-KEM Encapsulate size query");
     }
+    /* One spare byte for the long ciphertext case. */
     if (ret == CKR_OK) {
-        ciphertext = (CK_BYTE*)malloc(ctLen);
+        ciphertext = (CK_BYTE*)malloc(ctLen + 1);
         if (ciphertext == NULL)
             ret = CKR_HOST_MEMORY;
     }
@@ -2556,6 +2558,30 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
         CHECK_COND(ss1Len == ss2Len && XMEMCMP(ss1, ss2, ss1Len) != 0,
                    ret, "ML-KEM Shared secrets must differ for wrong key");
     }
+    /* A ciphertext one byte short or long is refused and creates no key. */
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &mech, privA, secretTmpl,
+                                            secretTmplCnt, ciphertext,
+                                            ctLen - 1, &badKey);
+        CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_LEN_RANGE,
+                       "ML-KEM Decapsulate short ciphertext");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(badKey == CK_INVALID_HANDLE, ret,
+                   "No key for a short ciphertext");
+    }
+    if (ret == CKR_OK) {
+        ciphertext[ctLen] = 0;
+        ret = funcListExt->C_DecapsulateKey(session, &mech, privA, secretTmpl,
+                                            secretTmplCnt, ciphertext,
+                                            ctLen + 1, &badKey);
+        CHECK_CKR_FAIL(ret, CKR_WRAPPED_KEY_LEN_RANGE,
+                       "ML-KEM Decapsulate long ciphertext");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(badKey == CK_INVALID_HANDLE, ret,
+                   "No key for a long ciphertext");
+    }
 
     if (ciphertext != NULL)
         free(ciphertext);
@@ -2563,6 +2589,8 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
         funcList->C_DestroyObject(session, encapKey);
     if (decapKey != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, decapKey);
+    if (badKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, badKey);
     if (privA != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, privA);
     if (pubA != CK_INVALID_HANDLE)
@@ -2884,6 +2912,196 @@ static CK_RV test_mlkem_secret_template_value(void* args)
     return ret;
 }
 
+/* Returns 1 when every byte of buf still holds the 0xa5 fill. */
+static int mlkem_buf_untouched(const CK_BYTE* buf, CK_ULONG len)
+{
+    CK_ULONG i;
+
+    for (i = 0; i < len; i++) {
+        if (buf[i] != 0xa5)
+            return 0;
+    }
+    return 1;
+}
+
+static CK_RV test_mlkem_secret_value_len(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret = CKR_OK;
+    CK_FUNCTION_LIST_3_2* funcListExt = (CK_FUNCTION_LIST_3_2*)funcList;
+    CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE secret = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE decapKey = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE badKey = CK_INVALID_HANDLE;
+    CK_MECHANISM mech = { CKM_ML_KEM, NULL, 0 };
+    CK_MECHANISM badMech = { CKM_SHA256, NULL, 0 };
+    CK_OBJECT_CLASS secretClass = CKO_SECRET_KEY;
+    CK_KEY_TYPE genericKeyType = CKK_GENERIC_SECRET;
+    CK_ULONG valueLen = 16;
+    CK_ULONG longLen[2] = { 32, 0 };
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,     &secretClass,    sizeof(secretClass)    },
+        { CKA_KEY_TYPE,  &genericKeyType, sizeof(genericKeyType) },
+        { CKA_VALUE_LEN, &valueLen,       sizeof(valueLen)       },
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    CK_ULONG readLen = 0;
+    CK_ATTRIBUTE getLen = { CKA_VALUE_LEN, &readLen, sizeof(readLen) };
+    CK_BYTE* ciphertext = NULL;
+    CK_ULONG ctLen = 0;
+    CK_ULONG bufLen = 0;
+
+    ret = gen_mlkem_keys(session, CKP_ML_KEM_768, &pub, &priv, NULL, 0,
+                         NULL, 0, 0);
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, NULL, &ctLen, &secret);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "ML-KEM Encapsulate size query with CKA_VALUE_LEN 16");
+    }
+    if (ret == CKR_OK) {
+        valueLen = 48;
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, NULL, &ctLen, &secret);
+        valueLen = 32;
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "ML-KEM Encapsulate size query with CKA_VALUE_LEN 48");
+    }
+    if (ret == CKR_OK) {
+        tmpl[2].pValue = NULL;
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, NULL, &ctLen, &secret);
+        tmpl[2].pValue = &valueLen;
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "ML-KEM Encapsulate size query with NULL CKA_VALUE_LEN");
+    }
+    if (ret == CKR_OK) {
+        tmpl[2].pValue = longLen;
+        tmpl[2].ulValueLen = sizeof(longLen);
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, NULL, &ctLen, &secret);
+        tmpl[2].pValue = &valueLen;
+        tmpl[2].ulValueLen = sizeof(valueLen);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "ML-KEM Encapsulate size query with long CKA_VALUE_LEN");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(ctLen == 0, ret,
+                   "Refused size queries leave the ciphertext length alone");
+    }
+    if (ret == CKR_OK) {
+        valueLen = 32;
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, NULL, &ctLen, &secret);
+        CHECK_CKR(ret, "ML-KEM Encapsulate size query with CKA_VALUE_LEN 32");
+    }
+    if (ret == CKR_OK) {
+        bufLen = ctLen;
+        ciphertext = (CK_BYTE*)malloc(bufLen);
+        if (ciphertext == NULL)
+            ret = CKR_HOST_MEMORY;
+    }
+    if (ret == CKR_OK) {
+        XMEMSET(ciphertext, 0xa5, bufLen);
+        valueLen = 16;
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, ciphertext, &ctLen,
+                                            &secret);
+        valueLen = 32;
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "ML-KEM Encapsulate with CKA_VALUE_LEN 16");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(secret == CK_INVALID_HANDLE &&
+                   mlkem_buf_untouched(ciphertext, bufLen), ret,
+                   "No key or ciphertext for CKA_VALUE_LEN 16");
+    }
+    if (ret == CKR_OK) {
+        ctLen = bufLen;
+        tmpl[2].ulValueLen = sizeof(CK_ULONG) - 1;
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, ciphertext, &ctLen,
+                                            &secret);
+        tmpl[2].ulValueLen = sizeof(CK_ULONG);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "ML-KEM Encapsulate with a short CKA_VALUE_LEN");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(secret == CK_INVALID_HANDLE &&
+                   mlkem_buf_untouched(ciphertext, bufLen), ret,
+                   "No key or ciphertext for a short CKA_VALUE_LEN");
+    }
+    if (ret == CKR_OK) {
+        ctLen = bufLen;
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, tmpl,
+                                            tmplCnt, ciphertext, &ctLen,
+                                            &secret);
+        CHECK_CKR(ret, "ML-KEM Encapsulate with CKA_VALUE_LEN 32");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, secret, &getLen, 1);
+        CHECK_CKR(ret, "ML-KEM read CKA_VALUE_LEN");
+    }
+    if (ret == CKR_OK)
+        CHECK_COND(readLen == 32, ret, "ML-KEM secret is 32 bytes");
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &mech, priv, tmpl,
+                                            tmplCnt, ciphertext, ctLen,
+                                            &decapKey);
+        CHECK_CKR(ret, "ML-KEM Decapsulate with CKA_VALUE_LEN 32");
+    }
+    if (ret == CKR_OK) {
+        readLen = 0;
+        ret = funcList->C_GetAttributeValue(session, decapKey, &getLen, 1);
+        CHECK_CKR(ret, "ML-KEM read decapsulated CKA_VALUE_LEN");
+    }
+    if (ret == CKR_OK)
+        CHECK_COND(readLen == 32, ret, "ML-KEM decap secret is 32 bytes");
+    if (ret == CKR_OK) {
+        valueLen = 16;
+        ret = funcListExt->C_DecapsulateKey(session, &mech, priv, tmpl,
+                                            tmplCnt, ciphertext, ctLen,
+                                            &badKey);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "ML-KEM Decapsulate with CKA_VALUE_LEN 16");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(badKey == CK_INVALID_HANDLE, ret,
+                   "No key for CKA_VALUE_LEN 16");
+    }
+    if (ret == CKR_OK) {
+        ctLen = bufLen;
+        ret = funcListExt->C_EncapsulateKey(session, &badMech, pub, tmpl,
+                                            tmplCnt, ciphertext, &ctLen,
+                                            &badKey);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_INVALID,
+                       "Encapsulate, wrong mechanism, CKA_VALUE_LEN 16");
+    }
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &badMech, priv, tmpl,
+                                            tmplCnt, ciphertext, bufLen,
+                                            &badKey);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_INVALID,
+                       "Decapsulate, wrong mechanism, CKA_VALUE_LEN 16");
+    }
+
+    if (ciphertext != NULL)
+        free(ciphertext);
+    if (badKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, badKey);
+    if (decapKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, decapKey);
+    if (secret != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, secret);
+    if (priv != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, priv);
+    if (pub != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, pub);
+
+    return ret;
+}
+
 static CK_RV test_mlkem_key_validation(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
@@ -2904,9 +3122,17 @@ static CK_RV test_mlkem_key_validation(void* args)
     CK_ULONG secretTmplCnt = sizeof(secretTmpl) / sizeof(*secretTmpl);
     CK_ULONG ctLen = 0;
     CK_BYTE dummyCt[1] = { 0 };
-#ifdef WOLFPKCS11_MLDSA
-    CK_OBJECT_HANDLE mldsaPub = CK_INVALID_HANDLE;
-    CK_OBJECT_HANDLE mldsaPriv = CK_INVALID_HANDLE;
+#ifdef HAVE_ECC
+    CK_OBJECT_HANDLE ecPub = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE ecPriv = CK_INVALID_HANDLE;
+    CK_MECHANISM ecGen = { CKM_EC_KEY_PAIR_GEN, NULL, 0 };
+    CK_ATTRIBUTE ecPubTmpl[] = {
+        { CKA_EC_PARAMS, ecc_p256_params, sizeof(ecc_p256_params) },
+    };
+    CK_ATTRIBUTE ecPrivTmpl[] = {
+        { CKA_SIGN, &ckTrue, sizeof(ckTrue) },
+    };
+    CK_MECHANISM badMech = { CKM_SHA256, NULL, 0 };
 #endif
 
     ret = gen_mlkem_keys(session, CKP_ML_KEM_512, &pub, &priv, NULL, 0,
@@ -2927,7 +3153,7 @@ static CK_RV test_mlkem_key_validation(void* args)
         ret = funcListExt->C_DecapsulateKey(session, &mech, pub, secretTmpl,
                                             secretTmplCnt, dummyCt,
                                             sizeof(dummyCt), &secret);
-        CHECK_CKR_FAIL(ret, CKR_KEY_HANDLE_INVALID,
+        CHECK_CKR_FAIL(ret, CKR_UNWRAPPING_KEY_HANDLE_INVALID,
                        "ML-KEM Decapsulate wrong key class");
     }
     if (ret == CKR_OK) {
@@ -2941,30 +3167,43 @@ static CK_RV test_mlkem_key_validation(void* args)
         ret = funcListExt->C_DecapsulateKey(session, &mech, 0x0DEADBEE,
                                             secretTmpl, secretTmplCnt, dummyCt,
                                             sizeof(dummyCt), &secret);
-        CHECK_CKR_FAIL(ret, CKR_KEY_HANDLE_INVALID,
+        CHECK_CKR_FAIL(ret, CKR_UNWRAPPING_KEY_HANDLE_INVALID,
                        "ML-KEM Decapsulate unresolved key handle");
     }
 
-#ifdef WOLFPKCS11_MLDSA
+#ifdef HAVE_ECC
     if (ret == CKR_OK) {
-        ret = gen_mldsa_keys(session, CKP_ML_DSA_44, &mldsaPub, &mldsaPriv,
-                             NULL, 0, NULL, 0, 0);
+        ret = funcList->C_GenerateKeyPair(session, &ecGen, ecPubTmpl, 1,
+                                          ecPrivTmpl, 1, &ecPub, &ecPriv);
+        CHECK_CKR(ret, "Generate EC key pair");
     }
     if (ret == CKR_OK) {
-        ret = funcListExt->C_EncapsulateKey(session, &mech, mldsaPub,
+        ret = funcListExt->C_EncapsulateKey(session, &mech, ecPub,
                                             secretTmpl, secretTmplCnt, NULL,
                                             &ctLen, &secret);
-        /* ML-DSA public keys default CKA_ENCAPSULATE to CK_FALSE, so the
-         * CKA_ENCAPSULATE gate fires before the key-type/mechanism check. */
-        CHECK_CKR_FAIL(ret, CKR_KEY_FUNCTION_NOT_PERMITTED,
+        CHECK_CKR_FAIL(ret, CKR_KEY_TYPE_INCONSISTENT,
                        "ML-KEM Encapsulate wrong key type");
     }
     if (ret == CKR_OK) {
-        ret = funcListExt->C_DecapsulateKey(session, &mech, mldsaPriv,
+        ret = funcListExt->C_DecapsulateKey(session, &mech, ecPriv,
                                             secretTmpl, secretTmplCnt, dummyCt,
                                             sizeof(dummyCt), &secret);
-        CHECK_CKR_FAIL(ret, CKR_KEY_FUNCTION_NOT_PERMITTED,
+        CHECK_CKR_FAIL(ret, CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT,
                        "ML-KEM Decapsulate wrong key type");
+    }
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_EncapsulateKey(session, &badMech, ecPub,
+                                            secretTmpl, secretTmplCnt, NULL,
+                                            &ctLen, &secret);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_INVALID,
+                       "Encapsulate wrong mechanism and key type");
+    }
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &badMech, ecPriv,
+                                            secretTmpl, secretTmplCnt, dummyCt,
+                                            sizeof(dummyCt), &secret);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_INVALID,
+                       "Decapsulate wrong mechanism and key type");
     }
 #endif
 
@@ -2974,11 +3213,11 @@ static CK_RV test_mlkem_key_validation(void* args)
         funcList->C_DestroyObject(session, pub);
     if (secret != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, secret);
-#ifdef WOLFPKCS11_MLDSA
-    if (mldsaPriv != CK_INVALID_HANDLE)
-        funcList->C_DestroyObject(session, mldsaPriv);
-    if (mldsaPub != CK_INVALID_HANDLE)
-        funcList->C_DestroyObject(session, mldsaPub);
+#ifdef HAVE_ECC
+    if (ecPriv != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, ecPriv);
+    if (ecPub != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, ecPub);
 #endif
 
     return ret;
@@ -3009,12 +3248,12 @@ static CK_RV test_mlkem_initial_states(void* args)
     CK_ULONG ctLen = 0;
     CK_BBOOL encapSensitive = CK_FALSE;
     CK_BBOOL encapExtractable = CK_TRUE;
-    CK_BBOOL encapAlwaysSensitive = CK_FALSE;
-    CK_BBOOL encapNeverExtractable = CK_FALSE;
+    CK_BBOOL encapAlwaysSensitive = CK_TRUE;
+    CK_BBOOL encapNeverExtractable = CK_TRUE;
     CK_BBOOL decapSensitive = CK_FALSE;
     CK_BBOOL decapExtractable = CK_TRUE;
-    CK_BBOOL decapAlwaysSensitive = CK_FALSE;
-    CK_BBOOL decapNeverExtractable = CK_FALSE;
+    CK_BBOOL decapAlwaysSensitive = CK_TRUE;
+    CK_BBOOL decapNeverExtractable = CK_TRUE;
     CK_ATTRIBUTE encapAttr[] = {
         { CKA_SENSITIVE,         &encapSensitive,         sizeof(encapSensitive) },
         { CKA_EXTRACTABLE,       &encapExtractable,       sizeof(encapExtractable) },
@@ -3071,15 +3310,15 @@ static CK_RV test_mlkem_initial_states(void* args)
     if (ret == CKR_OK) {
         CHECK_COND(encapSensitive == CK_TRUE &&
                    encapExtractable == CK_FALSE &&
-                   encapAlwaysSensitive == CK_TRUE &&
-                   encapNeverExtractable == CK_TRUE, ret,
+                   encapAlwaysSensitive == CK_FALSE &&
+                   encapNeverExtractable == CK_FALSE, ret,
                    "ML-KEM Encap key initial states");
     }
     if (ret == CKR_OK) {
         CHECK_COND(decapSensitive == CK_TRUE &&
                    decapExtractable == CK_FALSE &&
-                   decapAlwaysSensitive == CK_TRUE &&
-                   decapNeverExtractable == CK_TRUE, ret,
+                   decapAlwaysSensitive == CK_FALSE &&
+                   decapNeverExtractable == CK_FALSE, ret,
                    "ML-KEM Decap key initial states");
     }
 
@@ -3114,10 +3353,12 @@ static CK_RV test_mlkem_encap_decap_not_permitted(void* args)
     CK_BBOOL extractable = CK_TRUE;
     CK_BBOOL encapFlag = CK_FALSE;
     CK_BBOOL decapFlag = CK_FALSE;
+    CK_ULONG valueLen = 16;
     CK_ATTRIBUTE secretTmpl[] = {
         { CKA_CLASS,       &secretClass,    sizeof(secretClass)    },
         { CKA_KEY_TYPE,    &genericKeyType, sizeof(genericKeyType) },
         { CKA_EXTRACTABLE, &extractable,    sizeof(extractable)    },
+        { CKA_VALUE_LEN,   &valueLen,       sizeof(valueLen)       },
     };
     CK_ULONG secretTmplCnt = sizeof(secretTmpl) / sizeof(*secretTmpl);
     CK_ATTRIBUTE encapAttr[] = {
@@ -3128,6 +3369,7 @@ static CK_RV test_mlkem_encap_decap_not_permitted(void* args)
     };
     CK_ULONG ctLen = 0;
     CK_BYTE dummyCt[1] = { 0 };
+    CK_BYTE badParam = 0;
 
     ret = gen_mlkem_keys(session, CKP_ML_KEM_512, &pub, &priv, NULL, 0,
                          NULL, 0, 0);
@@ -3143,6 +3385,24 @@ static CK_RV test_mlkem_encap_decap_not_permitted(void* args)
     }
 
     mech.mechanism = CKM_ML_KEM;
+    mech.pParameter = &badParam;
+    mech.ulParameterLen = sizeof(badParam);
+
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, secretTmpl,
+                                            secretTmplCnt, NULL, &ctLen,
+                                            &secret);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_PARAM_INVALID,
+                       "Encapsulate bad parameter with CKA_ENCAPSULATE=FALSE");
+    }
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &mech, priv, secretTmpl,
+                                            secretTmplCnt, dummyCt,
+                                            sizeof(dummyCt), &secret);
+        CHECK_CKR_FAIL(ret, CKR_MECHANISM_PARAM_INVALID,
+                       "Decapsulate bad parameter with CKA_DECAPSULATE=FALSE");
+    }
+
     mech.pParameter = NULL;
     mech.ulParameterLen = 0;
 
@@ -5379,6 +5639,7 @@ static TEST_FUNC testFunc[] = {
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_bad_mech_params),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_secret_template_type),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_secret_template_value),
+    PKCS11TEST_FUNC_SESS_DECL(test_mlkem_secret_value_len),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_key_validation),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_initial_states),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_encap_decap_not_permitted),

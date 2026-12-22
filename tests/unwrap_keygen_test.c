@@ -681,7 +681,7 @@ static void test_decapsulate_ct_len_beyond_word32(CK_SESSION_HANDLE session)
         rv = list->C_DecapsulateKey(session, &mech, priv, tmpl, tmplCnt, ct,
                                     LEN_ABOVE_WORD32(ctLen), &key);
         CHECK_RV(rv, "ML-KEM decapsulate with ciphertext length beyond 32 bits",
-                 CKR_ARGUMENTS_BAD);
+                 CKR_WRAPPED_KEY_LEN_RANGE);
         if (rv == CKR_OK) {
             funcList->C_DestroyObject(session, key);
         }
