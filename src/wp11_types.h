@@ -648,6 +648,9 @@ typedef struct WP11_Token {
                                         * so the next one writes everything.
                                         * Not a bit-field: guarded by the
                                         * token lock, unlike userPinEmpty.   */
+    byte storeClear;                   /* Records of keys found twice at load
+                                        * are still to be cleared, by a pass
+                                        * that writes everything              */
     byte storePurge;                   /* Records the token does not use are
                                         * still to be removed                 */
     byte storeLoginDirty;              /* Failed login counts changed since

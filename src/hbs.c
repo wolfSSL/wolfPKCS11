@@ -673,8 +673,19 @@ static void wp11_Stateful_DropCopy(WP11_Token* token, WP11_Object* o,
     o->statefulHomeId = 0;
     if (wp11_storage_atomic() ||
             wp11_Stateful_ClearAt(o, tokenId, objId) != 0) {
-        token->storeDirty = 1;
+        token->storeClear = 1;
     }
+}
+
+/* Whether o's record is known to be sealed under another policy than o's, so
+ * that o can't sign with it. */
+static int wp11_Stateful_OtherPolicy(WP11_Object* o, const WP11_StatefulRec* r)
+{
+    byte policy[WC_SHA256_DIGEST_SIZE];
+
+    return wp11_Stateful_Policy(o, policy) == 0 &&
+        (r->policyLen != sizeof(policy) ||
+         XMEMCMP(r->policy, policy, sizeof(policy)) != 0);
 }
 
 /* Keep one object for each stateful key of a token that was just loaded.
@@ -682,7 +693,8 @@ static void wp11_Stateful_DropCopy(WP11_Token* token, WP11_Object* o,
  * Without a batch, a destroy that moves a key to the id of another one of its
  * type writes the new record before it overwrites the old one. A reset in
  * between leaves two objects that would sign with the same leaves. The record
- * that is further on is kept, or else the newest object's. */
+ * that is further on is kept. When they are equal, the newest object's is,
+ * unless only the other object can sign with it. */
 void wp11_Stateful_DropCopies(WP11_Token* token, int tokenId)
 {
     WP11_Object* a;
@@ -708,7 +720,9 @@ void wp11_Stateful_DropCopies(WP11_Token* token, int tokenId)
                     !wp11_Stateful_SameKey(&recA, &recB)) {
                 continue;
             }
-            if (recB.count > recA.count) {
+            if (recB.count > recA.count || (recB.count == recA.count &&
+                    wp11_Stateful_OtherPolicy(a, &recA) &&
+                    !wp11_Stateful_OtherPolicy(b, &recB))) {
                 wp11_Stateful_DropCopy(token, a, tokenId, idA);
                 break;
             }
@@ -1030,7 +1044,7 @@ static int wp11_Stateful_Sign(const WP11_StatefulOps* ops, unsigned char* data,
      * keys. */
     WP11_Lock_LockRO(priv->lock);
     /* Stored ids must match the object list before a state write by id. */
-    if (token->storeDirty) {
+    if (token->storeDirty || token->storeClear) {
         WP11_Lock_UnlockRO(priv->lock);
         WP11_Lock_LockRW(priv->lock);
         ret = wp11_Token_StoreIfDirty(priv->slot);

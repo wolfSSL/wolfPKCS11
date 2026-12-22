@@ -9793,7 +9793,7 @@ static int wp11_Token_StoreSome(WP11_Token* token, int tokenId, int what,
     WP11_Slot* held = NULL;
 #endif
 
-    if (token->storeDirty)
+    if (token->storeDirty || token->storeClear)
         what = WP11_STORE_PASS_ALL;
 
 #ifdef WP11_STORE_BATCH
@@ -9850,8 +9850,10 @@ static int wp11_Token_StoreSome(WP11_Token* token, int tokenId, int what,
 #endif
 
     if (ret == 0) {
-        if (what == WP11_STORE_PASS_ALL)
+        if (what == WP11_STORE_PASS_ALL) {
             token->storeDirty = 0;
+            token->storeClear = 0;
+        }
         if (what != WP11_STORE_PASS_OBJECT) {
             if (wp11_Token_StoredFlags(token) & (WP11_TOKEN_FLAG_PUB_USER |
                     WP11_TOKEN_FLAG_PUB_SO)) {
@@ -9913,17 +9915,33 @@ int wp11_Token_ObjectId(WP11_Token* token, WP11_Object* object)
 
 /**
  * Store the whole token when an earlier store pass failed, so stored ids
- * match the object list again.
+ * match the object list again, or when records are still to be cleared.
  *
  * @param [in]  slot  Slot. Caller holds the token lock for writing.
- * @return  0 on success or when nothing was pending.
+ * @return  0 on success, when nothing was pending, or when only records were
+ *          to be cleared and another process has stored the token since.
  * @return  Other value when the store pass failed.
  */
 int wp11_Token_StoreIfDirty(WP11_Slot* slot)
 {
-    if (!slot->token.storeDirty)
+    int ret;
+    WP11_Token* token = &slot->token;
+    byte oldDirty = token->storeDirty;
+
+    if (!oldDirty && !token->storeClear)
         return 0;
-    return wp11_Token_Store(&slot->token, (int)slot->id);
+    ret = wp11_Token_Store(token, (int)slot->id);
+#ifdef WP11_STORE_BATCH
+    if (ret != 0) {
+        /* A failed batch left storage as it was. */
+        token->storeDirty = oldDirty;
+        /* Loading the token again, as the next change does, looks for the
+         * records again. */
+        if (!oldDirty && token->storeStale)
+            ret = 0;
+    }
+#endif
+    return ret;
 }
 
 /**
@@ -10353,6 +10371,7 @@ int WP11_Library_Final(void)
 
             /* A pass with nothing pending keeps other processes current. */
             slotList[i].token.storeKeepGen = !slotList[i].token.storeDirty &&
+                !slotList[i].token.storeClear &&
                 !slotList[i].token.storeLoginDirty;
             storeRet = wp11_Slot_Store(&slotList[i], i + 1);
             slotList[i].token.storeKeepGen = 0;
@@ -15592,6 +15611,7 @@ static void wp11_Token_CopyLoaded(WP11_Token* dst, const WP11_Token* src)
     XMEMCPY(dst->pubBySo, src->pubBySo, sizeof(dst->pubBySo));
     dst->pubKeyStored = src->pubKeyStored;
     dst->userPinSetEmpty = src->userPinSetEmpty;
+    dst->storeClear = src->storeClear;
 }
 
 /**
@@ -15842,6 +15862,7 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
         token->objCnt = 0;
         token->tokenFlags = 0;
         token->storeGenKnown = 0;
+        token->storeClear = 0;
         token->state = WP11_TOKEN_STATE_UNKNOWN;
         ret = wp11_Token_Load(slot, (int)slot->id, token, prev);
         if (ret != 0) {
