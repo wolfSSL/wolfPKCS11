@@ -8835,7 +8835,7 @@ static int wp11_KeyBufSet(const byte* key, size_t len)
  * @param  token  [in]  Token.
  * @return  1 when any byte of the key is set, 0 otherwise.
  */
-static int wp11_Token_KeySet(const WP11_Token* token)
+int wp11_Token_KeySet(const WP11_Token* token)
 {
     return wp11_KeyBufSet(token->key, sizeof(token->key));
 }
@@ -14711,6 +14711,9 @@ int WP11_Session_AddObject(WP11_Session* session, int onToken,
  *                                is only safe inside an object call.
  * @return  WP11_OBJECT_ALREADY_REMOVED if the object was no longer linked, i.e.
  *          a concurrent caller already removed it; the caller must not free it.
+ *          WP11_OBJECT_COPY_LEFT if checkDestroyable is set and the state in a
+ *          copy of the stateful key can't be cleared, or not yet; the object is
+ *          left in place and must not be freed.
  *          WP11_OBJECT_NOT_DESTROYABLE if checkDestroyable is set and the object
  *          has CKA_DESTROYABLE = CK_FALSE; the object is left in place and must
  *          not be freed.

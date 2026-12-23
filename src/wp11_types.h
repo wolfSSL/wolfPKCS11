@@ -744,6 +744,7 @@ WP11_LOCAL int wp11_DecryptData(byte* out, const byte* data, int len,
 WP11_LOCAL void wp11_Object_EncodeDone(WP11_Object* object,
                                        unsigned char* oldData, int oldLen,
                                        word32 newLen, int ret);
+WP11_LOCAL int wp11_Token_KeySet(const WP11_Token* token);
 
 #ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
 /* Commit the write at close, outside any store batch. */

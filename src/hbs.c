@@ -682,9 +682,10 @@ static int wp11_Stateful_OtherPolicy(WP11_Object* o, const WP11_StatefulRec* r)
  * Without a batch, a destroy that moves a key writes its records at the new id
  * before it overwrites the old state. A reset in between leaves two objects
  * with one handle that would sign with the same leaves. The object whose state
- * is further on signs, or the newest one when they are equal, unless its policy
- * is another than its record's. Storage is left alone here: the states are not
- * authenticated yet, and another process may be in the middle of the move. */
+ * is further on signs. When they are equal, one whose policy is not its
+ * record's does not, and otherwise the one an earlier load picked does, or else
+ * the newest. Storage is left alone here: the states are not authenticated yet,
+ * and another process may be in the middle of the move. */
 void wp11_Stateful_FindCopies(WP11_Token* token)
 {
     WP11_Object* a;
@@ -694,6 +695,7 @@ void wp11_Stateful_FindCopies(WP11_Token* token)
     WP11_StatefulRec recB;
     int hasA;
     int hasB;
+    int otherA;
 
     if (wp11_storage_atomic())
         return;
@@ -704,12 +706,22 @@ void wp11_Stateful_FindCopies(WP11_Token* token)
         for (b = a->next; b != NULL; b = b->next) {
             hasB = wp11_Stateful_IsKey(b) && wp11_Stateful_Parse(b->keyData,
                 (word32)b->keyDataLen, &recB) == 0;
-            drop = (hasB && !hasA) ? a : b;
+            /* A moved key of another type keeps its handle. */
+            drop = (hasB && !hasA && wp11_Stateful_IsKey(a)) ? a : b;
             /* A device holds the state of its keys itself. */
             if (hasA && hasB && recA.kind == WP11_STATEFUL_KIND_SEALED &&
                     wp11_Stateful_SameKey(&recA, &recB)) {
-                if (recB.count > recA.count || (recB.count == recA.count &&
-                        wp11_Stateful_OtherPolicy(a, &recA))) {
+                otherA = wp11_Stateful_OtherPolicy(a, &recA);
+                if (recA.count != recB.count) {
+                    if (recB.count > recA.count)
+                        drop = a;
+                }
+                else if (otherA != wp11_Stateful_OtherPolicy(b, &recB)) {
+                    if (otherA)
+                        drop = a;
+                }
+                /* An earlier load gave the other one a new, higher handle. */
+                else if (b->handle < a->handle) {
                     drop = a;
                 }
                 drop->statefulCopy = 1;
@@ -723,8 +735,9 @@ void wp11_Stateful_FindCopies(WP11_Token* token)
 
 /* Clear the states that copies of o's key hold, before o uses a leaf or is
  * destroyed. When o's own state did not unseal, one that is not behind it is
- * kept, as it may be the only good one. Caller holds the token lock, for
- * writing or with the state lock. */
+ * kept, as it may be the only good one. Fails before a login, when that is not
+ * known yet. Caller holds the token lock, for writing or with the state
+ * lock. */
 int wp11_Stateful_ClearCopies(WP11_Object* o)
 {
     int ret = 0;
@@ -754,10 +767,15 @@ int wp11_Stateful_ClearCopies(WP11_Object* o)
         if (!copy->statefulCopy ||
                 wp11_Stateful_Parse(copy->keyData, (word32)copy->keyDataLen,
                     &recCopy) != 0 ||
-                !wp11_Stateful_SameKey(&rec, &recCopy) ||
-                (!unsealed && recCopy.count >= rec.count)) {
+                !wp11_Stateful_SameKey(&rec, &recCopy)) {
             continue;
         }
+        if (!unsealed && !wp11_Token_KeySet(token)) {
+            ret = BAD_STATE_E;
+            break;
+        }
+        if (!unsealed && recCopy.count >= rec.count)
+            continue;
         ret = wp11_Stateful_ClearAt(copy, (int)o->slot->id, id);
         if (ret != 0)
             break;

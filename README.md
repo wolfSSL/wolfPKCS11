@@ -181,12 +181,18 @@ What this **detects and refuses** (fail-closed):
   place, while the key is loaded - checked before every signature.
 * Two objects that hold the state of one key, as a power loss during
   `C_DestroyObject` can leave in a custom store or the TPM store - found when
-  the token loads, and only one of them signs. Normally the two states are
-  equal, and then the newest object signs, otherwise the one whose state is
-  further on. The other object returns `CKR_DEVICE_ERROR`. Its state is cleared
-  before the key signs or is destroyed; while the store can't clear it, neither
-  works, but other keys still sign. If the record of the object that should
-  sign is damaged, no object signs with the key and the other state is kept.
+  the token loads, and only one of them signs: the one whose state is further
+  on. Normally the two states are equal. Then an object whose policy attributes
+  don't match its record does not sign, and otherwise the one picked at an
+  earlier load does, or else the newest object. The other object returns
+  `CKR_DEVICE_ERROR`. Its state is cleared before the key signs or is destroyed;
+  while the store can't clear it, neither works, but other keys still sign.
+  Before a login the key can't be destroyed either, as its record is not
+  checked yet. If the record of the object that should sign is damaged, no
+  object signs with the key and the other state is kept. Destroying the damaged
+  object and loading the token again lets the other one sign, unless the damaged
+  record has the higher signature count: then the destroy clears the other state
+  too, as it may be behind.
 
 Several processes can sign with the same key in one token directory. With the
 default file store, each signature takes a lock on the token directory and
