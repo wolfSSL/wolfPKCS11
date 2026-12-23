@@ -1052,15 +1052,18 @@ static int full_store_setup(int limit, CK_SESSION_HANDLE* session,
     return 0;
 }
 
-/* Encrypt a block with every secret key and sign with every EC private key,
- * verifying with its public key when that is there too. Counts the keys. */
+/* Encrypt a block with every secret key, when AES-CBC is there, and sign with
+ * every EC private key, verifying with its public key when that is there too.
+ * Counts the keys. */
 static int check_keys(CK_SESSION_HANDLE session, int* pubs, int* privs,
     int* secrets)
 {
     CK_RV rv;
     CK_MECHANISM ecdsa = { CKM_ECDSA, NULL, 0 };
+#ifdef HAVE_AES_CBC
     byte iv[16];
     CK_MECHANISM cbc = { CKM_AES_CBC, iv, sizeof(iv) };
+#endif
     CK_OBJECT_HANDLE found[16];
     CK_OBJECT_HANDLE priv;
     byte hash[32];
@@ -1068,11 +1071,12 @@ static int check_keys(CK_SESSION_HANDLE session, int* pubs, int* privs,
     CK_ULONG len;
     int i;
 
-    XMEMSET(iv, 0, sizeof(iv));
     XMEMSET(hash, 0x5a, sizeof(hash));
     *pubs = find_class(session, CKO_PUBLIC_KEY, -1, found, 16);
     *privs = find_class(session, CKO_PRIVATE_KEY, -1, found, 16);
     *secrets = find_class(session, CKO_SECRET_KEY, -1, found, 16);
+#ifdef HAVE_AES_CBC
+    XMEMSET(iv, 0, sizeof(iv));
     for (i = 0; i < *secrets; i++) {
         rv = funcList->C_EncryptInit(session, &cbc, found[i]);
         CHECK_RV(rv, "Encrypt init");
@@ -1080,6 +1084,7 @@ static int check_keys(CK_SESSION_HANDLE session, int* pubs, int* privs,
         rv = funcList->C_Encrypt(session, hash, sizeof(hash), sig, &len);
         CHECK_RV(rv, "Encrypt");
     }
+#endif
     for (i = 0; i <= FULL_PAIRS; i++) {
         if (find_class(session, CKO_PRIVATE_KEY, i, &priv, 1) != 1)
             continue;
