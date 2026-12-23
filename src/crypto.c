@@ -35,6 +35,9 @@
 
 #include <wolfpkcs11/pkcs11.h>
 #include <wolfpkcs11/internal.h>
+#ifdef WOLFPKCS11_MLKEM
+#include <wolfssl/wolfcrypt/wc_mlkem.h>
+#endif
 
 #include <limits.h>
 
@@ -1817,9 +1820,8 @@ static CK_RV SetAttributeValue(WP11_Session* session, WP11_Object* obj,
     /* CKA_MODIFIABLE enforcement (Fenrir 1343) lives in C_SetAttributeValue,
      * not this shared helper - C_CopyObject also funnels through here with
      * newObject=FALSE after the new object has just inherited the source
-     * object's modifiable flag via WP11_Object_Copy, and copy semantics are
-     * governed by CKA_COPYABLE (already checked separately), not
-     * CKA_MODIFIABLE. */
+     * object's modifiable flag via WP11_Object_Copy. What a copy may change is
+     * checked by CheckCopyFlags. */
 
     rv = CheckAttributes(pTemplate, ulCount, 1);
     if (rv != CKR_OK)
@@ -2225,7 +2227,8 @@ static CK_RV RefreshForObject(WP11_Session* session, CK_OBJECT_HANDLE hObject)
 
 /**
  * Take back an object that a failing call added. Other sessions may already
- * use it, so it is discarded like a destroyed object.
+ * use it, so it is discarded like a destroyed object. One that a store without
+ * a batch fails to let go of stays on the token.
  *
  * @param  session  [in]      Session the call is made on.
  * @param  obj      [in]      Object the call added.
@@ -2247,6 +2250,8 @@ static void RemoveAddedObject(WP11_Session* session, WP11_Object* obj,
                 break;
             continue;
         }
+        if (ret == WP11_OBJECT_STILL_STORED)
+            break;
         WP11_Slot_DiscardObject(slot, obj);
         /* A refused pass removed it only in memory, so load and retry. */
         if (ret != BAD_STATE_E || WP11_Slot_Refresh(slot) != 0 ||
@@ -2951,6 +2956,27 @@ CK_RV C_CreateObject(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate,
     return rv;
 }
 
+/* Check what a C_CopyObject template changed, from the flags of the copy before
+ * and after it was applied. PKCS#11 v3.1 sec 4.1.3 allows these changes but
+ * lets a token refuse them. A copy of a private object stays private. A copy of
+ * a CKA_MODIFIABLE=CK_FALSE key gains no new use, does not become trusted and
+ * stays unmodifiable. */
+static CK_RV CheckCopyFlags(word32 before, word32 after)
+{
+    word32 gained = after & ~before;
+    word32 lost = before & ~after;
+
+    if ((lost & WP11_FLAG_PRIVATE) != 0)
+        return CKR_TEMPLATE_INCONSISTENT;
+    if ((before & WP11_FLAG_NOT_MODIFIABLE) != 0 &&
+            ((lost & WP11_FLAG_NOT_MODIFIABLE) != 0 ||
+             (gained & (WP11_FLAG_KEY_USAGE | WP11_FLAG_TRUSTED)) != 0)) {
+        return CKR_ATTRIBUTE_READ_ONLY;
+    }
+
+    return CKR_OK;
+}
+
 /**
  * Copy the object in the session or on the token associated with the session.
  *
@@ -2961,12 +2987,19 @@ CK_RV C_CreateObject(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate,
  * @param  phNewObject   [out]  Handle of object created.
  * @return  CKR_CRYPTOKI_NOT_INITIALIZED when library not initialized.
  *          CKR_SESSION_HANDLE_INVALID when session handle is not valid.
- *          CKR_ARGUMENTS_BAD when pTemplate or phNewObject is NULL.
+ *          CKR_ARGUMENTS_BAD when phNewObject is NULL, pTemplate is NULL and
+ *          ulCount is not 0, or ulCount is more than INT_MAX.
  *          CKR_SESSION_READ_ONLY when the session cannot create objects.
  *          CKR_OBJECT_HANDLE_INVALID when handle is not to a valid object.
  *          CKR_TEMPLATE_INCOMPLETE when CKA_KEY_TYPE is missing.
  *          CKR_ATTRIBUTE_VALUE_INVALID when an attribute has invalid value or
  *          length.
+ *          CKR_ATTRIBUTE_READ_ONLY when the template changes an attribute that
+ *          is read-only, or when the object has CKA_MODIFIABLE set to CK_FALSE
+ *          and the template gives it a new use, sets CKA_TRUSTED to CK_TRUE or
+ *          sets CKA_MODIFIABLE to CK_TRUE.
+ *          CKR_TEMPLATE_INCONSISTENT when the template makes a private object
+ *          public.
  *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
  *          CKR_FUNCTION_FAILED when creating the object fails.
  *          CK_UNAVAILABLE_INFORMATION when an attribute type is not supported.
@@ -2985,6 +3018,7 @@ static CK_RV wp11_C_CopyObject(CK_SESSION_HANDLE hSession,
     WP11_Object* newObj = NULL;
     CK_ATTRIBUTE* attr;
     CK_KEY_TYPE keyType;
+    word32 flags;
     int onToken = 0;
 
     WOLFPKCS11_ENTER("C_CopyObject");
@@ -3011,7 +3045,7 @@ static CK_RV wp11_C_CopyObject(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_CopyObject", rv);
         return rv;
     }
-    if (pTemplate == NULL && ulCount > 0) {
+    if ((pTemplate == NULL && ulCount > 0) || ulCount > (CK_ULONG)INT_MAX) {
         rv = CKR_ARGUMENTS_BAD;
         WOLFPKCS11_LEAVE("C_CopyObject", rv);
         return rv;
@@ -3123,8 +3157,12 @@ static CK_RV wp11_C_CopyObject(CK_SESSION_HANDLE hSession,
     }
 
     if (pTemplate != NULL) {
+        /* Still the source's flags. */
+        flags = WP11_Object_GetFlags(newObj);
         rv = SetAttributeValue(session, newObj, pTemplate, ulCount, CK_FALSE,
                                NULL);
+        if (rv == CKR_OK)
+            rv = CheckCopyFlags(flags, WP11_Object_GetFlags(newObj));
         if (rv != CKR_OK) {
             WP11_Object_Free(newObj);
             return rv;
@@ -3250,6 +3288,12 @@ static CK_RV wp11_C_DestroyObject(CK_SESSION_HANDLE hSession,
          * C_DestroyObject on the same shared token-object handle). That thread
          * owns the free; do not touch the object again. */
         rv = CKR_OBJECT_HANDLE_INVALID;
+        WOLFPKCS11_LEAVE("C_DestroyObject", rv);
+        return rv;
+    }
+    if (ret == WP11_OBJECT_STILL_STORED) {
+        /* A store failure that was undone; object left in place. */
+        rv = CKR_FUNCTION_FAILED;
         WOLFPKCS11_LEAVE("C_DestroyObject", rv);
         return rv;
     }
@@ -3618,7 +3662,7 @@ static CK_RV wp11_C_SetAttributeValue(CK_SESSION_HANDLE hSession,
             rv = CKR_SESSION_READ_ONLY;
             break;
         }
-        /* PKCS#11 v2.40 4.4.1; C_CopyObject goes by CKA_COPYABLE instead. */
+        /* PKCS#11 v2.40 4.4.1; C_CopyObject has CheckCopyFlags instead. */
         if (!WP11_Object_IsModifiable(obj)) {
             rv = CKR_ACTION_PROHIBITED;
             break;
@@ -14378,6 +14422,28 @@ CK_RV C_MessageVerifyFinal(CK_SESSION_HANDLE hSession)
 
 #if defined (WOLFPKCS11_PKCS11_V3_2)
 
+#ifdef WOLFPKCS11_MLKEM
+/* The new key is the whole shared secret, as CKM_ML_KEM defines no KDF. */
+static CK_RV CheckKemValueLen(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount)
+{
+    CK_ULONG i;
+    CK_ULONG len;
+
+    for (i = 0; i < ulCount; i++) {
+        if (pTemplate[i].type != CKA_VALUE_LEN)
+            continue;
+        if (pTemplate[i].pValue == NULL ||
+                pTemplate[i].ulValueLen != sizeof(CK_ULONG)) {
+            return CKR_ATTRIBUTE_VALUE_INVALID;
+        }
+        XMEMCPY(&len, pTemplate[i].pValue, sizeof(CK_ULONG));
+        if (len != WC_ML_KEM_SS_SZ)
+            return CKR_TEMPLATE_INCONSISTENT;
+    }
+    return CKR_OK;
+}
+#endif
+
 static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                                    CK_MECHANISM_PTR pMechanism,
                                    CK_OBJECT_HANDLE hPublicKey,
@@ -14415,11 +14481,6 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
     if (WP11_Object_GetClass(pubObj) != CKO_PUBLIC_KEY)
         return CKR_KEY_HANDLE_INVALID;
 
-    ret = CheckOpSupportedRv(pubObj, CKA_ENCAPSULATE,
-                             CKR_KEY_FUNCTION_NOT_PERMITTED);
-    if (ret != CKR_OK)
-        return (CK_RV)ret;
-
     /* Only require R/W session for token objects */
     if (!WP11_Session_IsRW(session)) {
         CK_ATTRIBUTE* tokenAttr = NULL;
@@ -14452,6 +14513,14 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                 pMechanism->ulParameterLen != 0) {
                 return CKR_MECHANISM_PARAM_INVALID;
             }
+            if (WP11_Object_GetType(pubObj) != CKK_ML_KEM)
+                return CKR_KEY_TYPE_INCONSISTENT;
+            rv = (CK_RV)CheckOpSupportedRv(pubObj, CKA_ENCAPSULATE,
+                                           CKR_KEY_FUNCTION_NOT_PERMITTED);
+            if (rv == CKR_OK)
+                rv = CheckKemValueLen(pTemplate, ulAttributeCount);
+            if (rv != CKR_OK)
+                return rv;
             ret = WP11_MlKem_Encapsulate(pubObj, &derivedKey, &keyLen,
                                          pCiphertext, pulCiphertextLen);
             if (ret < 0)
@@ -14479,8 +14548,6 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
                                            secretKeyLen);
             if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
-            if (rv == CKR_OK)
-                rv = SetInitialStates(secretObj);
             if (rv == CKR_OK)
                 rv = AddObject(session, secretObj, pTemplate, ulAttributeCount,
                                phKey);
@@ -14559,14 +14626,9 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
 
     ret = WP11_Object_Find(session, hPrivateKey, &privObj);
     if (ret != 0)
-        return CKR_KEY_HANDLE_INVALID;
+        return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
     if (WP11_Object_GetClass(privObj) != CKO_PRIVATE_KEY)
-        return CKR_KEY_HANDLE_INVALID;
-
-    ret = CheckOpSupportedRv(privObj, CKA_DECAPSULATE,
-                             CKR_KEY_FUNCTION_NOT_PERMITTED);
-    if (ret != CKR_OK)
-        return (CK_RV)ret;
+        return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
 
     /* Only require R/W session for token objects */
     if (!WP11_Session_IsRW(session)) {
@@ -14600,8 +14662,14 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
                 pMechanism->ulParameterLen != 0) {
                 return CKR_MECHANISM_PARAM_INVALID;
             }
-            if (!CK_ULONG_FITS_WORD32(ulCiphertextLen))
-                return CKR_ARGUMENTS_BAD;
+            if (WP11_Object_GetType(privObj) != CKK_ML_KEM)
+                return CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT;
+            rv = (CK_RV)CheckOpSupportedRv(privObj, CKA_DECAPSULATE,
+                                           CKR_KEY_FUNCTION_NOT_PERMITTED);
+            if (rv == CKR_OK)
+                rv = CheckKemValueLen(pTemplate, ulAttributeCount);
+            if (rv != CKR_OK)
+                return rv;
             ret = WP11_MlKem_Decapsulate(privObj, &derivedKey, &keyLen,
                                          pCiphertext, ulCiphertextLen);
             if (ret < 0)
@@ -14623,8 +14691,6 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
                                            secretKeyLen);
             if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
-            if (rv == CKR_OK)
-                rv = SetInitialStates(secretObj);
             if (rv == CKR_OK)
                 rv = AddObject(session, secretObj, pTemplate, ulAttributeCount,
                                phKey);

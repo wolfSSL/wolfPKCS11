@@ -336,7 +336,27 @@ Enables debugging printf's for store.
 #### Define WOLFPKCS11_CUSTOM_STORE
 
 Removes default implementation of storage functions.
-See wolfpkcs11/store.h for prototypes of functions to implement.
+See wolfpkcs11/store.h for prototypes of functions to implement, and what they
+must do when the store is full.
+
+A custom store writes the records of a token one at a time, not as a unit:
+
+- When `C_DestroyObject` can't store the token without the object, the object
+  stays and its records are put back. If they can't be put back, the object is
+  gone until the token is loaded again, but can be back after that. A later
+  store tries again to finish the destroy. If it can't, the token may not load.
+  An HSS or XMSS private key whose record can't be read stays without its
+  state, so it can't sign.
+- A call that creates token objects and then fails, such as a key pair
+  generation, key derivation or unwrap, can leave some of them on the token,
+  where they can be used, when the store fails to remove them again.
+- Losing power during `C_DestroyObject` can leave a token that does not load.
+- Records that a reset in the middle of a create or destroy leaves past the
+  last object are removed by the next create or destroy. A record left at the
+  id of an object of another type can stay. It only takes up room.
+
+The first three also apply to `WOLFPKCS11_TPM_STORE`, which does not look for
+records left behind.
 
 #### Define WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT
 
@@ -440,11 +460,36 @@ versions may need to update templates or error-handling:
   used to truncate the derived value.
 - `C_CopyObject` enforces `CKA_COPYABLE` (returns `CKR_ACTION_PROHIBITED`
   on `CK_FALSE`).
+- `C_CopyObject` returns `CKR_ATTRIBUTE_READ_ONLY` when the template of a copy
+  of a `CKA_MODIFIABLE=CK_FALSE` object turns on a key usage attribute, such as
+  `CKA_DECRYPT` or `CKA_UNWRAP`, turns on `CKA_TRUSTED`, or sets
+  `CKA_MODIFIABLE` to `CK_TRUE`. PKCS#11 leaves this to the token. To fix the
+  permitted usages of a key, such as a trusted wrapping key, create it with
+  `CKA_MODIFIABLE`, `CKA_COPYABLE` and `CKA_EXTRACTABLE` set to `CK_FALSE`, and
+  with each usage it must not have set to `CK_FALSE`. Some usages are on by
+  default, such as `CKA_DECRYPT` for a secret key, and an extractable key can be
+  wrapped, then unwrapped with other usages.
+  A trusted key also needs `CKA_PRIVATE` set to `CK_FALSE`. Only the SO can set
+  `CKA_TRUSTED`, and once a user PIN is set the SO gets `CKR_USER_NOT_LOGGED_IN`
+  when creating a private object.
+- `C_CopyObject` returns `CKR_TEMPLATE_INCONSISTENT` when the template sets
+  `CKA_PRIVATE` to `CK_FALSE` for a private object.
 - `C_DestroyObject` enforces `CKA_DESTROYABLE` (returns
   `CKR_ACTION_PROHIBITED` on `CK_FALSE`).
 - `C_EncapsulateKey`/`C_DecapsulateKey` enforce `CKA_ENCAPSULATE` /
   `CKA_DECAPSULATE` and return `CKR_KEY_FUNCTION_NOT_PERMITTED` when the
-  flag is `CK_FALSE`.
+  flag is `CK_FALSE`. With `CKM_ML_KEM`, a key that is not an ML-KEM key
+  returns `CKR_KEY_TYPE_INCONSISTENT` from `C_EncapsulateKey` and
+  `CKR_UNWRAPPING_KEY_TYPE_INCONSISTENT` from `C_DecapsulateKey`. A
+  `C_DecapsulateKey` key handle that does not resolve or is not a private
+  key returns `CKR_UNWRAPPING_KEY_HANDLE_INVALID`.
+- `C_EncapsulateKey` and `C_DecapsulateKey` set `CKA_ALWAYS_SENSITIVE` and
+  `CKA_NEVER_EXTRACTABLE` of the new key to `CK_FALSE`, as PKCS#11 3.2
+  requires. A `CKA_VALUE_LEN` other than the 32-byte shared secret returns
+  `CKR_TEMPLATE_INCONSISTENT`, and a malformed one
+  `CKR_ATTRIBUTE_VALUE_INVALID`, also from a `C_EncapsulateKey` ciphertext
+  size query. `C_DecapsulateKey` returns `CKR_WRAPPED_KEY_LEN_RANGE` for a
+  ciphertext that is not the length of the key's parameter set.
 - `C_SetAttributeValue` rejects flipping `CKA_COPYABLE` or
   `CKA_DESTROYABLE` from `CK_FALSE` back to `CK_TRUE`, returning
   `CKR_ATTRIBUTE_READ_ONLY` per spec section 4.4.1.
@@ -484,8 +529,8 @@ versions may need to update templates or error-handling:
   `CKR_ATTRIBUTE_TYPE_INVALID`.
 - A key handle that does not resolve returns `CKR_KEY_HANDLE_INVALID`
   instead of `CKR_OBJECT_HANDLE_INVALID` from the operation init functions,
-  `C_DigestKey`, `C_DeriveKey`, `C_EncapsulateKey`, `C_DecapsulateKey` and
-  for the key to wrap in `C_WrapKey`.
+  `C_DigestKey`, `C_DeriveKey`, `C_EncapsulateKey` and for the key to wrap
+  in `C_WrapKey`.
 - A `CK_ULONG`, `CK_BBOOL` or `CK_DATE` attribute of the wrong length in a
   template returns `CKR_ATTRIBUTE_VALUE_INVALID` instead of
   `CKR_BUFFER_TOO_SMALL`. When `C_GetAttributeValue` returns

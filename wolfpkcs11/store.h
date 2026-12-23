@@ -55,10 +55,18 @@
  * @param [out]  store  Return pointer to context data.
  * @return  0 on success.
  * @return  -4 when data not available.
+ * @return  -5 when opening for write and there is no room for a new record.
  * @return  Other value to indicate failure.
  *
  * With a custom store (WOLFPKCS11_CUSTOM_STORE), any failure to open for
- * writing, -4 included, fails the operation that writes.
+ * writing, -4 included, fails the operation that writes. Only after a -5 does
+ * destroying an object make room for the one that replaces it and try again.
+ *
+ * A custom store writes one record at a time. To keep the stored token loadable
+ * when one of them fails, wolfPKCS11 relies on the following:
+ *  - writing a record that exists needs no room for a new one,
+ *  - removing a record frees its room at once,
+ *  - an open for write that fails for lack of room leaves nothing behind.
  */
 WP11_LOCAL int wolfPKCS11_Store_Open(int type, CK_ULONG id1, CK_ULONG id2, int read,
     void** store);

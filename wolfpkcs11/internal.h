@@ -33,6 +33,10 @@
 #include <wolfssl/wolfcrypt/wc_encrypt.h>
 #include <wolfssl/wolfcrypt/hash.h>
 
+#include <wolfpkcs11/pkcs11.h>
+#include <wolfpkcs11/version.h>
+
+/* WOLFPKCS11_* feature macros are defined by pkcs11.h. */
 #ifdef WOLFPKCS11_MLDSA
 #include <wolfssl/wolfcrypt/wc_mldsa.h>
 #endif
@@ -44,9 +48,6 @@
 #ifdef WOLFPKCS11_XMSS
 #include <wolfssl/wolfcrypt/wc_xmss.h>
 #endif
-
-#include <wolfpkcs11/pkcs11.h>
-#include <wolfpkcs11/version.h>
 
 /* wc_ForceZero was added in wolfSSL 5.8.4. Provide a fallback for older
  * versions to securely zero sensitive memory. */
@@ -324,6 +325,19 @@ C_EXTRA_FLAGS="-DWOLFSSL_PUBLIC_MP -DWC_RSA_DIRECT"
 #define WP11_FLAG_DERIVE               0x00040000
 #define WP11_FLAG_ENCAPSULATE          0x00080000
 #define WP11_FLAG_DECAPSULATE          0x00100000
+/* Flags that let a key be used for an operation. Add new ones here so that a
+ * copy of a CKA_MODIFIABLE=CK_FALSE key can not gain them. */
+#define WP11_FLAG_KEY_USAGE            (WP11_FLAG_DECRYPT        | \
+                                        WP11_FLAG_ENCRYPT        | \
+                                        WP11_FLAG_SIGN           | \
+                                        WP11_FLAG_VERIFY         | \
+                                        WP11_FLAG_SIGN_RECOVER   | \
+                                        WP11_FLAG_VERIFY_RECOVER | \
+                                        WP11_FLAG_UNWRAP         | \
+                                        WP11_FLAG_WRAP           | \
+                                        WP11_FLAG_DERIVE         | \
+                                        WP11_FLAG_ENCAPSULATE    | \
+                                        WP11_FLAG_DECAPSULATE)
 /* These three flags invert their attribute's spec default (CK_TRUE). When the
  * flag is set, the attribute reads as CK_FALSE; clear means CK_TRUE. */
 #define WP11_FLAG_NOT_COPYABLE         0x00200000
@@ -665,6 +679,10 @@ WP11_LOCAL int WP11_Session_AddObject(WP11_Session* session, int onToken,
  * from the 0 / negative store-status codes returned on a successful removal. The
  * caller must not free the object a second time. */
 #define WP11_OBJECT_ALREADY_REMOVED 1
+/* Returned by WP11_Session_RemoveObjectByHandle when a store without a batch
+ * failed and still holds the object. It is left in place and must not be
+ * freed. */
+#define WP11_OBJECT_STILL_STORED 4
 /* Returned by WP11_Session_RemoveObjectByHandle (only when checkDestroyable is
  * set) when the object is still linked but has CKA_DESTROYABLE = CK_FALSE. The
  * object is left in place and must not be freed. */
@@ -740,6 +758,7 @@ WP11_LOCAL CK_OBJECT_CLASS WP11_Object_GetClass(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsCopyable(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsDestroyable(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsModifiable(WP11_Object* object);
+WP11_LOCAL word32 WP11_Object_GetFlags(WP11_Object* object);
 
 #ifdef WOLFPKCS11_NSS
 WP11_LOCAL int WP11_Object_SetTrust(WP11_Object* object, unsigned char** data,

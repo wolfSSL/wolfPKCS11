@@ -787,12 +787,12 @@ CK_RV C_CreateObject(CK_SESSION_HANDLE hSession, CK_ATTRIBUTE_PTR pTemplate, CK_
  * \return CKR_CRYPTOKI_NOT_INITIALIZED if C_Initialize was not called.
  * \return CKR_SESSION_HANDLE_INVALID if hSession is invalid.
  * \return CKR_OBJECT_HANDLE_INVALID if hObject is invalid.
- * \return CKR_TEMPLATE_INCONSISTENT if attributes conflict.
+ * \return CKR_TEMPLATE_INCONSISTENT if attributes conflict, or if the template sets CKA_PRIVATE to CK_FALSE for a private object.
  * \return CKR_ATTRIBUTE_TYPE_INVALID if attribute type is invalid.
  * \return CKR_ATTRIBUTE_VALUE_INVALID if attribute value is invalid.
- * \return CKR_ATTRIBUTE_READ_ONLY if trying to modify read-only attribute.
+ * \return CKR_ATTRIBUTE_READ_ONLY if trying to modify read-only attribute, or if the object has CKA_MODIFIABLE set to CK_FALSE and the template turns on a key usage attribute or CKA_TRUSTED, or sets CKA_MODIFIABLE to CK_TRUE.
  * \return CKR_ACTION_PROHIBITED if object cannot be copied.
- * \return CKR_ARGUMENTS_BAD if phNewObject is NULL_PTR.
+ * \return CKR_ARGUMENTS_BAD if phNewObject is NULL_PTR, if pTemplate is NULL_PTR and ulCount is not 0, or if ulCount is more than INT_MAX.
  * 
  * \param hSession The session handle.
  * \param hObject Handle of the object to copy.
