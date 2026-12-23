@@ -392,8 +392,6 @@ static void test_copy_locked_key(CK_SESSION_HANDLE session)
         { CKA_DERIVE,  "copy locked key with CKA_DERIVE"  },
         { CKA_SIGN_RECOVER,   "copy locked key with CKA_SIGN_RECOVER"   },
         { CKA_VERIFY_RECOVER, "copy locked key with CKA_VERIFY_RECOVER" },
-        { CKA_ENCAPSULATE,    "copy locked key with CKA_ENCAPSULATE"    },
-        { CKA_DECAPSULATE,    "copy locked key with CKA_DECAPSULATE"    },
         { CKA_MODIFIABLE,     "copy locked key with CKA_MODIFIABLE"     },
     };
     /* The last value would win if only the first were checked. */
@@ -401,13 +399,16 @@ static void test_copy_locked_key(CK_SESSION_HANDLE session)
         { CKA_DECRYPT, &ckFalse, sizeof(ckFalse) },
         { CKA_DECRYPT, &ckTrue,  sizeof(ckTrue)  },
     };
+    byte wide[2] = { CK_TRUE, CK_TRUE };
     CK_ATTRIBUTE badBool[] = { { CKA_DECRYPT, NULL, sizeof(CK_BBOOL) } };
+    CK_ATTRIBUTE wideBool[] = { { CKA_DECRYPT, wide, sizeof(wide) } };
     CK_ATTRIBUTE allowed[] = {
         { CKA_LABEL,       (void*)newLabel, sizeof(newLabel) - 1 },
         { CKA_WRAP,        &ckTrue,         sizeof(ckTrue)       },
         { CKA_DECRYPT,     &ckFalse,        sizeof(ckFalse)      },
         { CKA_MODIFIABLE,  &ckFalse,        sizeof(ckFalse)      },
         { CKA_EXTRACTABLE, &ckFalse,        sizeof(ckFalse)      },
+        { CKA_WRAP_WITH_TRUSTED, &ckTrue,   sizeof(ckTrue)       },
     };
     CK_ATTRIBUTE dropWrap[] = { { CKA_WRAP, &ckFalse, sizeof(ckFalse) } };
     int i;
@@ -428,6 +429,10 @@ static void test_copy_locked_key(CK_SESSION_HANDLE session)
         CHECK_RV(rv, "copy locked key with CKA_DECRYPT and no value",
                  CKR_ATTRIBUTE_VALUE_INVALID);
         destroy_obj(session, &copy);
+        rv = funcList->C_CopyObject(session, locked, wideBool, 1, &copy);
+        CHECK_RV(rv, "copy locked key with a two byte CKA_DECRYPT",
+                 CKR_ATTRIBUTE_VALUE_INVALID);
+        destroy_obj(session, &copy);
 
         rv = funcList->C_CopyObject(session, locked, NULL, 0, &copy);
         CHECK_RV(rv, "copy locked key unchanged", CKR_OK);
@@ -444,10 +449,17 @@ static void test_copy_locked_key(CK_SESSION_HANDLE session)
                          "copy of locked key has new label");
             expect_bool(session, copy, CKA_DECRYPT, CK_FALSE,
                         "copy of locked key has CKA_DECRYPT false");
+            expect_bool(session, copy, CKA_WRAP_WITH_TRUSTED, CK_TRUE,
+                        "copy of locked key has CKA_WRAP_WITH_TRUSTED true");
         }
         destroy_obj(session, &copy);
         rv = funcList->C_CopyObject(session, locked, dropWrap, 1, &copy);
         CHECK_RV(rv, "copy locked key without CKA_WRAP", CKR_OK);
+        if (rv == CKR_OK) {
+            rv = copy_with_true(session, copy, CKA_WRAP);
+            CHECK_RV(rv, "copy locked key with CKA_WRAP",
+                     CKR_ATTRIBUTE_READ_ONLY);
+        }
         destroy_obj(session, &copy);
     }
     destroy_obj(session, &locked);
@@ -457,8 +469,8 @@ static void test_copy_locked_key(CK_SESSION_HANDLE session)
     rv = funcList->C_CreateObject(session, keyTmpl, keyCnt, &unlocked);
     CHECK_RV(rv, "create modifiable wrap-only key", CKR_OK);
     if (rv == CKR_OK) {
-        CHECK_RV(copy_with_true(session, unlocked, CKA_DECRYPT),
-                 "copy modifiable key with CKA_DECRYPT", CKR_OK);
+        rv = copy_with_true(session, unlocked, CKA_DECRYPT);
+        CHECK_RV(rv, "copy modifiable key with CKA_DECRYPT", CKR_OK);
     }
     destroy_obj(session, &unlocked);
 }

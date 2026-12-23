@@ -16304,6 +16304,17 @@ int WP11_Object_IsModifiable(WP11_Object* object)
     return (wp11_Object_Flags(object) & WP11_FLAG_NOT_MODIFIABLE) == 0;
 }
 
+/**
+ * Get the flags of the object.
+ *
+ * @param  object  [in]  Object object.
+ * @return  WP11_FLAG_* bits of the object.
+ */
+word32 WP11_Object_GetFlags(WP11_Object* object)
+{
+    return wp11_Object_Flags(object);
+}
+
 #if !defined(NO_RSA) || defined(HAVE_ECC)
 /**
  * Set the multi-precision integer from the data.
