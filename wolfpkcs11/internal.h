@@ -325,6 +325,19 @@ C_EXTRA_FLAGS="-DWOLFSSL_PUBLIC_MP -DWC_RSA_DIRECT"
 #define WP11_FLAG_DERIVE               0x00040000
 #define WP11_FLAG_ENCAPSULATE          0x00080000
 #define WP11_FLAG_DECAPSULATE          0x00100000
+/* Flags that let a key be used for an operation. Add new ones here so that a
+ * copy of a CKA_MODIFIABLE=CK_FALSE key can not gain them. */
+#define WP11_FLAG_KEY_USAGE            (WP11_FLAG_DECRYPT        | \
+                                        WP11_FLAG_ENCRYPT        | \
+                                        WP11_FLAG_SIGN           | \
+                                        WP11_FLAG_VERIFY         | \
+                                        WP11_FLAG_SIGN_RECOVER   | \
+                                        WP11_FLAG_VERIFY_RECOVER | \
+                                        WP11_FLAG_UNWRAP         | \
+                                        WP11_FLAG_WRAP           | \
+                                        WP11_FLAG_DERIVE         | \
+                                        WP11_FLAG_ENCAPSULATE    | \
+                                        WP11_FLAG_DECAPSULATE)
 /* These three flags invert their attribute's spec default (CK_TRUE). When the
  * flag is set, the attribute reads as CK_FALSE; clear means CK_TRUE. */
 #define WP11_FLAG_NOT_COPYABLE         0x00200000
@@ -739,6 +752,7 @@ WP11_LOCAL CK_OBJECT_CLASS WP11_Object_GetClass(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsCopyable(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsDestroyable(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsModifiable(WP11_Object* object);
+WP11_LOCAL word32 WP11_Object_GetFlags(WP11_Object* object);
 
 #ifdef WOLFPKCS11_NSS
 WP11_LOCAL int WP11_Object_SetTrust(WP11_Object* object, unsigned char** data,

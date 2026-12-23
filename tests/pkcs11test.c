@@ -7441,6 +7441,7 @@ static CK_RV test_wrap_key_wrap_with_trusted(void* args)
     byte wrappedKey[40], keyData[16];
     CK_ULONG wrappedKeyLen;
     CK_BBOOL ckTrusted = CK_TRUE;
+    CK_BBOOL modifiable = CK_FALSE;
     CK_BBOOL onToken = CK_FALSE;
     CK_ATTRIBUTE untrustedWrapTmpl[] = {
         { CKA_CLASS,       &secretKeyClass,   sizeof(secretKeyClass)    },
@@ -7460,6 +7461,9 @@ static CK_RV test_wrap_key_wrap_with_trusted(void* args)
         { CKA_TRUSTED,     &ckTrusted,        sizeof(CK_BBOOL)          },
         { CKA_TOKEN,       &onToken,          sizeof(onToken)           },
         { CKA_PRIVATE,     &ckFalse,          sizeof(ckFalse)           },
+        { CKA_MODIFIABLE,  &modifiable,       sizeof(modifiable)        },
+        { CKA_DECRYPT,     &ckFalse,          sizeof(ckFalse)           },
+        { CKA_UNWRAP,      &ckFalse,          sizeof(ckFalse)           },
     };
     CK_ULONG trustedWrapTmplCnt = sizeof(trustedWrapTmpl) /
                                   sizeof(*trustedWrapTmpl);
@@ -7471,6 +7475,10 @@ static CK_RV test_wrap_key_wrap_with_trusted(void* args)
         { CKA_WRAP_WITH_TRUSTED, &ckTrusted,        sizeof(CK_BBOOL)          },
     };
     CK_ULONG wwtTmplCnt = sizeof(wwtTmpl) / sizeof(*wwtTmpl);
+    static const CK_ATTRIBUTE_TYPE copyAttr[] = {
+        CKA_DECRYPT, CKA_UNWRAP, CKA_MODIFIABLE
+    };
+    int i;
 
     memset(keyData, 0x55, sizeof(keyData));
 
@@ -7487,6 +7495,35 @@ static CK_RV test_wrap_key_wrap_with_trusted(void* args)
         ret = funcList->C_CreateObject(session, trustedWrapTmpl,
                                        trustedWrapTmplCnt, &trustedKey);
         CHECK_CKR(ret, "Create trusted AES wrapping key (SO)");
+    }
+    /* The SO can trust a copy of a modifiable key but not of a locked one. */
+    for (i = 0; ret == CKR_OK && i < 2; i++) {
+        CK_OBJECT_HANDLE plainKey = CK_INVALID_HANDLE;
+        CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+        CK_ATTRIBUTE trustTmpl[] = {
+            { CKA_TRUSTED, &ckTrue, sizeof(ckTrue) },
+        };
+
+        modifiable = (i == 0) ? CK_TRUE : CK_FALSE;
+        ckTrusted = CK_FALSE;
+        ret = funcList->C_CreateObject(session, trustedWrapTmpl,
+                                       trustedWrapTmplCnt, &plainKey);
+        CHECK_CKR(ret, "Create untrusted AES wrapping key (SO)");
+        ckTrusted = CK_TRUE;
+        if (ret == CKR_OK) {
+            ret = funcList->C_CopyObject(session, plainKey, trustTmpl, 1,
+                                         &copy);
+            if (ret == CKR_OK)
+                funcList->C_DestroyObject(session, copy);
+            funcList->C_DestroyObject(session, plainKey);
+            if (i == 0) {
+                CHECK_CKR(ret, "SO trusts copy of modifiable key");
+            }
+            else {
+                CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_READ_ONLY,
+                               "SO trusts copy of locked key");
+            }
+        }
     }
     if (ret == CKR_OK) {
         onToken = CK_TRUE;
@@ -7543,6 +7580,23 @@ static CK_RV test_wrap_key_wrap_with_trusted(void* args)
         ret = funcList->C_WrapKey(session, &mech, trustedTokenKey, key,
                                   wrappedKey, &wrappedKeyLen);
         CHECK_CKR(ret, "Wrap with trusted token key created by SO");
+    }
+    /* A copy of the locked trusted key gains no new use and stays locked. */
+    for (i = 0; ret == CKR_OK &&
+             i < (int)(sizeof(copyAttr) / sizeof(*copyAttr)); i++) {
+        CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+        CK_ATTRIBUTE copyTmpl[] = {
+            { CKA_TOKEN, &ckFalse, sizeof(ckFalse) },
+            { CKA_WRAP,  &ckTrue,  sizeof(ckTrue)  },
+        };
+
+        copyTmpl[1].type = copyAttr[i];
+        ret = funcList->C_CopyObject(session, trustedTokenKey, copyTmpl, 2,
+                                     &copy);
+        if (ret == CKR_OK)
+            funcList->C_DestroyObject(session, copy);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_READ_ONLY,
+                       "Copy of locked trusted key gaining a use");
     }
     funcList->C_DestroyObject(session, untrustedKey);
     funcList->C_DestroyObject(session, trustedKey);
@@ -21668,6 +21722,107 @@ static CK_RV test_op_active_after_digest_key_no_store(void* args)
 #endif /* !NO_SHA256 */
 #endif /* !NO_HMAC */
 
+/* A private object must not be copied as a public one, which would be usable
+ * without a login. A public object may be copied as a private one. */
+static CK_RV test_copy_private_to_public(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    CK_OBJECT_HANDLE pubObj = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE privObj = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE copy = CK_INVALID_HANDLE;
+    CK_BBOOL isPrivate = CK_FALSE;
+    byte value[] = { 1, 2, 3, 4 };
+#ifndef NO_AES
+    CK_OBJECT_HANDLE lockedKey = CK_INVALID_HANDLE;
+    CK_ATTRIBUTE lockedTmpl[] = {
+        { CKA_CLASS,      &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,   &aesKeyType,     sizeof(aesKeyType)     },
+        { CKA_VALUE,      aes_128_key,     sizeof(aes_128_key)    },
+        { CKA_TOKEN,      &ckFalse,        sizeof(ckFalse)        },
+        { CKA_PRIVATE,    &ckTrue,         sizeof(ckTrue)         },
+        { CKA_MODIFIABLE, &ckFalse,        sizeof(ckFalse)        },
+    };
+#endif
+    CK_ATTRIBUTE dataTmpl[] = {
+        { CKA_CLASS,   &dataClass, sizeof(dataClass) },
+        { CKA_TOKEN,   &ckFalse,   sizeof(ckFalse)   },
+        { CKA_PRIVATE, &ckFalse,   sizeof(ckFalse)   },
+        { CKA_VALUE,   value,      sizeof(value)     },
+    };
+    CK_ATTRIBUTE privTmpl[] = { { CKA_PRIVATE, &ckTrue,  sizeof(ckTrue)  } };
+    CK_ATTRIBUTE pubTmpl[]  = { { CKA_PRIVATE, &ckFalse, sizeof(ckFalse) } };
+    /* The last value would win if only the first were checked. */
+    CK_ATTRIBUTE twiceTmpl[] = {
+        { CKA_PRIVATE, &ckTrue,  sizeof(ckTrue)  },
+        { CKA_PRIVATE, &ckFalse, sizeof(ckFalse) },
+    };
+    CK_ATTRIBUTE getTmpl[] = {
+        { CKA_PRIVATE, &isPrivate, sizeof(isPrivate) },
+    };
+
+    ret = funcList->C_CreateObject(session, dataTmpl,
+                                   sizeof(dataTmpl) / sizeof(*dataTmpl),
+                                   &pubObj);
+    CHECK_CKR(ret, "Create public data object");
+    if (ret == CKR_OK) {
+        ret = funcList->C_CopyObject(session, pubObj, pubTmpl, 1, &copy);
+        CHECK_CKR(ret, "Copy public object as public");
+    }
+    if (ret == CKR_OK) {
+        funcList->C_DestroyObject(session, copy);
+        ret = funcList->C_CopyObject(session, pubObj, privTmpl, 1, &privObj);
+        CHECK_CKR(ret, "Copy public object as private");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, privObj, getTmpl, 1);
+        CHECK_CKR(ret, "Get CKA_PRIVATE of private copy");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(isPrivate == CK_TRUE, ret, "Copy is private");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_CopyObject(session, privObj, privTmpl, 1, &copy);
+        CHECK_CKR(ret, "Copy private object as private");
+    }
+    if (ret == CKR_OK) {
+        funcList->C_DestroyObject(session, copy);
+        ret = funcList->C_CopyObject(session, privObj, pubTmpl, 1, &copy);
+        if (ret == CKR_OK)
+            funcList->C_DestroyObject(session, copy);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "Copy private object as public");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_CopyObject(session, privObj, twiceTmpl, 2, &copy);
+        if (ret == CKR_OK)
+            funcList->C_DestroyObject(session, copy);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "Copy private object as public, repeated attribute");
+    }
+#ifndef NO_AES
+    if (ret == CKR_OK) {
+        ret = funcList->C_CreateObject(session, lockedTmpl,
+                                       sizeof(lockedTmpl) / sizeof(*lockedTmpl),
+                                       &lockedKey);
+        CHECK_CKR(ret, "Create locked private key");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_CopyObject(session, lockedKey, pubTmpl, 1, &copy);
+        if (ret == CKR_OK)
+            funcList->C_DestroyObject(session, copy);
+        CHECK_CKR_FAIL(ret, CKR_TEMPLATE_INCONSISTENT,
+                       "Copy locked private key as public");
+    }
+    funcList->C_DestroyObject(session, lockedKey);
+#endif
+
+    funcList->C_DestroyObject(session, privObj);
+    funcList->C_DestroyObject(session, pubObj);
+
+    return ret;
+}
+
 /* CKA_COPYABLE=CK_FALSE must cause C_CopyObject to return
  * CKR_ACTION_PROHIBITED (PKCS#11 v2.40 sec. 11.7.5). */
 static CK_RV test_copy_object_not_copyable(void* args)
@@ -22048,6 +22203,7 @@ static TEST_FUNC testFunc[] = {
     PKCS11TEST_FUNC_SESS_DECL(test_create_session_obj_ro_session),
 #endif
     PKCS11TEST_FUNC_SESS_DECL(test_copy_object_deep_copy),
+    PKCS11TEST_FUNC_SESS_DECL(test_copy_private_to_public),
     PKCS11TEST_FUNC_SESS_DECL(test_copy_object_not_copyable),
     PKCS11TEST_FUNC_SESS_DECL(test_destroy_object_not_destroyable),
 #if !defined(NO_DH) && !defined(WOLFPKCS11_NSS)

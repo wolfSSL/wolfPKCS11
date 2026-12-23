@@ -2011,6 +2011,64 @@ static CK_RV test_mlkem_gen_keys_priv_param_set(void* args)
     return ret;
 }
 
+/* A copy of a locked ML-KEM key can not gain encapsulate or decapsulate. */
+static CK_RV test_mlkem_copy_locked_key(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    CK_ML_KEM_PARAMETER_SET_TYPE paramSet = CKP_ML_KEM_512;
+    CK_MECHANISM mech = { CKM_ML_KEM_KEY_PAIR_GEN, NULL, 0 };
+    CK_OBJECT_HANDLE key[2] = { CK_INVALID_HANDLE, CK_INVALID_HANDLE };
+    CK_OBJECT_HANDLE copy;
+    CK_BBOOL ckFalse = CK_FALSE;
+    CK_BBOOL modifiable;
+    CK_ATTRIBUTE pubKeyTmpl[] = {
+        { CKA_PARAMETER_SET, &paramSet,   sizeof(paramSet)   },
+        { CKA_ENCAPSULATE,   &ckFalse,    sizeof(ckFalse)    },
+        { CKA_MODIFIABLE,    &modifiable, sizeof(modifiable) },
+    };
+    CK_ATTRIBUTE privKeyTmpl[] = {
+        { CKA_DECAPSULATE, &ckFalse,    sizeof(ckFalse)    },
+        { CKA_MODIFIABLE,  &modifiable, sizeof(modifiable) },
+    };
+    CK_ATTRIBUTE useTmpl[] = {
+        { CKA_ENCAPSULATE, &ckTrue, sizeof(ckTrue) },
+        { CKA_DECAPSULATE, &ckTrue, sizeof(ckTrue) },
+    };
+    int i;
+    int j;
+
+    ret = CKR_OK;
+    for (i = 0; ret == CKR_OK && i < 2; i++) {
+        modifiable = (i == 0) ? CK_TRUE : CK_FALSE;
+        ret = funcList->C_GenerateKeyPair(session, &mech, pubKeyTmpl,
+                                sizeof(pubKeyTmpl) / sizeof(*pubKeyTmpl),
+                                privKeyTmpl,
+                                sizeof(privKeyTmpl) / sizeof(*privKeyTmpl),
+                                &key[0], &key[1]);
+        CHECK_CKR(ret, "Generate ML-KEM key with no use");
+        for (j = 0; ret == CKR_OK && j < 2; j++) {
+            ret = funcList->C_CopyObject(session, key[j], &useTmpl[j], 1,
+                                         &copy);
+            if (ret == CKR_OK)
+                funcList->C_DestroyObject(session, copy);
+            if (i == 0) {
+                CHECK_CKR(ret, "Copy modifiable ML-KEM key gaining a use");
+            }
+            else {
+                CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_READ_ONLY,
+                               "Copy locked ML-KEM key gaining a use");
+            }
+        }
+        for (j = 0; j < 2; j++) {
+            funcList->C_DestroyObject(session, key[j]);
+            key[j] = CK_INVALID_HANDLE;
+        }
+    }
+
+    return ret;
+}
+
 static CK_RV test_mlkem_gen_keys_768(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
@@ -5627,6 +5685,7 @@ static TEST_FUNC testFunc[] = {
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_gen_keys_priv_param_set),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_gen_keys_768),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_gen_keys_1024),
+    PKCS11TEST_FUNC_SESS_DECL(test_mlkem_copy_locked_key),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_gen_keys_id),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_gen_keys_token),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_token_keys),

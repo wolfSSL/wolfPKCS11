@@ -446,6 +446,20 @@ versions may need to update templates or error-handling:
   used to truncate the derived value.
 - `C_CopyObject` enforces `CKA_COPYABLE` (returns `CKR_ACTION_PROHIBITED`
   on `CK_FALSE`).
+- `C_CopyObject` returns `CKR_ATTRIBUTE_READ_ONLY` when the template of a copy
+  of a `CKA_MODIFIABLE=CK_FALSE` object turns on a key usage attribute, such as
+  `CKA_DECRYPT` or `CKA_UNWRAP`, turns on `CKA_TRUSTED`, or sets
+  `CKA_MODIFIABLE` to `CK_TRUE`. PKCS#11 leaves this to the token. To fix the
+  permitted usages of a key, such as a trusted wrapping key, create it with
+  `CKA_MODIFIABLE`, `CKA_COPYABLE` and `CKA_EXTRACTABLE` set to `CK_FALSE`, and
+  with each usage it must not have set to `CK_FALSE`. Some usages are on by
+  default, such as `CKA_DECRYPT` for a secret key, and an extractable key can be
+  wrapped, then unwrapped with other usages.
+  A trusted key also needs `CKA_PRIVATE` set to `CK_FALSE`. Only the SO can set
+  `CKA_TRUSTED`, and once a user PIN is set the SO gets `CKR_USER_NOT_LOGGED_IN`
+  when creating a private object.
+- `C_CopyObject` returns `CKR_TEMPLATE_INCONSISTENT` when the template sets
+  `CKA_PRIVATE` to `CK_FALSE` for a private object.
 - `C_DestroyObject` enforces `CKA_DESTROYABLE` (returns
   `CKR_ACTION_PROHIBITED` on `CK_FALSE`).
 - `C_EncapsulateKey`/`C_DecapsulateKey` enforce `CKA_ENCAPSULATE` /
