@@ -351,6 +351,8 @@ struct WP11_Object {
     int statefulStoreId;               /* Store id + 1 for the next state     */
     int statefulHomeId;                /* Store id + 1 of the last record     */
     int statefulHomeNext;              /* Store id + 1 once the pass commits  */
+    int statefulOldId;                 /* Store id + 1 of a record a move is
+                                        * still to overwrite                  */
     byte statefulResealed;             /* Key data re-sealed but not stored   */
     byte statefulState;                /* Token RW, or token RO + storeLock   */
 #endif
@@ -655,6 +657,10 @@ typedef struct WP11_Token {
     int storeObjCnt;                   /* Objects the stored token record
                                         * names, or -1 when not known. Only
                                         * used without a store batch          */
+#ifdef WOLFPKCS11_CUSTOM_STORE
+    byte storeCheckLeft;               /* Records past the last object are to
+                                        * be looked for                       */
+#endif
     int storeSoFailBase;               /* SO failed logins last stored        */
     int storeUserFailBase;             /* User failed logins last stored      */
     WP11_Object* storeUnstoreObj;      /* Object a destroy removes            */

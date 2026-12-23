@@ -322,7 +322,21 @@ Enables debugging printf's for store.
 #### Define WOLFPKCS11_CUSTOM_STORE
 
 Removes default implementation of storage functions.
-See wolfpkcs11/store.h for prototypes of functions to implement.
+See wolfpkcs11/store.h for prototypes of functions to implement, and what they
+must do when the store is full.
+
+A custom store writes the records of a token one at a time, not as a unit:
+
+- When `C_DestroyObject` fails, the object is gone until the token is loaded
+  again, but can be back after that. A later store tries again to finish the
+  destroy. If that fails too, the token may not load.
+- Losing power during `C_DestroyObject` can leave a token that does not load.
+- Records that a reset in the middle of a create or destroy leaves past the
+  last object are removed by the next create or destroy. A record left at the
+  id of an object of another type can stay. It only takes up room.
+
+The first two also apply to `WOLFPKCS11_TPM_STORE`, which does not look for
+records left behind.
 
 #### Define WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT
 
