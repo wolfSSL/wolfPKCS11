@@ -792,12 +792,14 @@ static int custom_store_test(void)
     CHECK(find_obj(session, "objC") == 0, "Failed create not added");
     CHECK(find_obj(session, "objF") == 0, "Failed create not added");
 
-    /* A destroy whose commit fails reports it. The object is gone, and the
-     * token is written in full when finalized. */
+    /* A destroy whose commit fails reports it, and the object stays. */
     failCommitAt = commitCnt;
     rv = destroy_obj(session, "objE");
     failCommitAt = -1;
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed commit fails the destroy");
+    CHECK(find_obj(session, "objE") == 1, "Object still there");
+    rv = destroy_obj(session, "objE");
+    CHECK_RV(rv, "Destroy objE");
     CHECK(find_obj(session, "objE") == 0, "Destroyed object removed");
 
     /* NOT_AVAILABLE_E from a commit fails the create too, rather than
@@ -999,6 +1001,17 @@ static CK_RV gen_aes(CK_SESSION_HANDLE session)
         sizeof(tmpl) / sizeof(tmpl[0]), &key);
 }
 
+/* The newer of the two AES keys on the token, or CK_INVALID_HANDLE when there
+ * are not two. */
+static CK_OBJECT_HANDLE second_aes(CK_SESSION_HANDLE session)
+{
+    CK_OBJECT_HANDLE key[3];
+
+    if (find_class(session, CKO_SECRET_KEY, -1, key, 3) != 2)
+        return CK_INVALID_HANDLE;
+    return (key[0] > key[1]) ? key[0] : key[1];
+}
+
 static CK_RV gen_ecc(CK_SESSION_HANDLE session, byte id, CK_OBJECT_HANDLE* pub)
 {
     CK_MECHANISM mech = { CKM_EC_KEY_PAIR_GEN, NULL, 0 };
@@ -1179,13 +1192,15 @@ static int full_store_destroy_test(void)
 }
 
 /* A destroy that finds no room for the object that takes the freed id, even
- * in place of the destroyed one, fails and leaves a token that loads. So does
- * a create after it, which would otherwise write over records in use. */
+ * in place of the destroyed one, fails and leaves the object where it was, in
+ * memory too. So C_Finalize needs no room either, and with create of 1 other
+ * creates and destroys go on working. */
 static int no_room_destroy_test(int create)
 {
     CK_RV rv;
     CK_SESSION_HANDLE session;
     CK_OBJECT_HANDLE pub;
+    int pubs, privs, secrets, commits;
 
     if (full_store_setup(FULL_RECORDS + 2, &session, &pub) != 0)
         return -1;
@@ -1194,25 +1209,84 @@ static int no_room_destroy_test(int create)
     rv = funcList->C_DestroyObject(session, pub);
     CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
     CHECK(noRoomCnt == 2, "Tried again in place of the destroyed object");
+    CHECK(check_keys(session, &pubs, &privs, &secrets) == 0 &&
+          pubs == FULL_PAIRS && privs == FULL_PAIRS && secrets == 1,
+          "Every object still there");
+    commits = object_commits(0);
     if (create) {
         rv = gen_aes(session);
-        CHECK(rv == CKR_FUNCTION_FAILED, "Create after a failed destroy");
+        CHECK_RV(rv, "Create after a failed destroy");
+        rv = funcList->C_DestroyObject(session, second_aes(session));
+        CHECK_RV(rv, "Destroy the newest object after a failed destroy");
+        CHECK(object_commits(0) == commits, "Other records not stored again");
     }
-    /* The destroy did not reach the store. */
+    else {
+        rv = funcList->C_Finalize(NULL);
+        CHECK_RV(rv, "Finalize after a failed destroy");
+        rv = pkcs11_init();
+        CHECK_RV(rv, "Initialize");
+        rv = open_user_session(&session);
+        CHECK_RV(rv, "Open user session");
+    }
+    CHECK(noRoomCnt == 2, "Failed destroy not tried again");
     if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
         return -1;
 
-    /* Once there is room, the next store finishes the destroy. */
+    /* The object can be destroyed with the same handle once there is room. */
     CHECK(find_class(session, CKO_PUBLIC_KEY, 0, &pub, 1) == 1,
           "Oldest public key");
     noRoomType = WOLFPKCS11_STORE_ECCKEY_PRIV;
     rv = funcList->C_DestroyObject(session, pub);
     noRoomType = -1;
     CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
-    rv = gen_aes(session);
-    CHECK_RV(rv, "Create once there is room");
-    if (reset_and_check(&session, FULL_PAIRS - 1, 2) != 0)
+    rv = funcList->C_DestroyObject(session, pub);
+    CHECK_RV(rv, "Destroy once there is room");
+    if (reset_and_check(&session, FULL_PAIRS - 1, 1) != 0)
         return -1;
+    full_store_end();
+    return 0;
+}
+
+/* After a destroy that failed, C_Finalize with any one of its changes to the
+ * store failing leaves a token that loads with every object. */
+static int finalize_fail_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE pub;
+    int i;
+
+    if (full_store_setup(STORE_RECORDS, &session, &pub) != 0)
+        return -1;
+    (void)funcList->C_Finalize(NULL);
+    CHECK(records_copy(saved, records) == 0, "Save the store");
+
+    for (i = 0, injectCnt = 1; injectCnt != 0; i++) {
+        CHECK(records_copy(records, saved) == 0, "Restore the store");
+        rv = pkcs11_init();
+        CHECK_RV(rv, "Initialize");
+        rv = open_user_session(&session);
+        CHECK_RV(rv, "Open user session");
+        CHECK(find_class(session, CKO_PUBLIC_KEY, 0, &pub, 1) == 1,
+              "Oldest public key");
+        noRoomType = WOLFPKCS11_STORE_ECCKEY_PRIV;
+        rv = funcList->C_DestroyObject(session, pub);
+        noRoomType = -1;
+        CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
+        injectCnt = 0;
+        failOpAt = opCnt + i;
+        rv = funcList->C_Finalize(NULL);
+        failOpAt = -1;
+        CHECK((rv == CKR_OK) == (injectCnt == 0), "Finalize");
+        rv = pkcs11_init();
+        CHECK_RV(rv, "Initialize again");
+        rv = open_user_session(&session);
+        CHECK_RV(rv, "Open user session again");
+        if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
+            return -1;
+        (void)funcList->C_Finalize(NULL);
+    }
+    CHECK(i > FULL_RECORDS, "Every record failed");
     full_store_end();
     return 0;
 }
@@ -1275,7 +1349,9 @@ static int destroy_fail_run(int d, int i, int j, int full, int empties,
     CK_RV rv;
     CK_SESSION_HANDLE session;
     CK_OBJECT_HANDLE obj;
-    int pubs, privs, secrets, gone;
+    CK_OBJECT_CLASS objClass;
+    CK_ATTRIBUTE attr = { CKA_CLASS, &objClass, sizeof(objClass) };
+    int pubs, privs, secrets, gone, kept;
 
     CHECK(records_copy(records, saved) == 0, "Restore the store");
     storeLimit = STORE_RECORDS;
@@ -1297,6 +1373,11 @@ static int destroy_fail_run(int d, int i, int j, int full, int empties,
     failOpEmpties = 0;
     if (injectCnt == 0)
         CHECK_RV(rv, "Destroy");
+    kept = funcList->C_GetAttributeValue(session, obj, &attr, 1) == CKR_OK;
+    CHECK(!kept || rv == CKR_FUNCTION_FAILED, "Only a failed destroy keeps it");
+    CHECK(check_keys(session, &pubs, &privs, &secrets) == 0 &&
+          pubs + privs + secrets == 2 * FULL_PAIRS + kept,
+          "Keys after the destroy");
     if (carryOn) {
         storeLimit = STORE_RECORDS;
         rv = gen_aes(session);
@@ -1307,12 +1388,13 @@ static int destroy_fail_run(int d, int i, int j, int full, int empties,
         return -1;
     }
     gone = 1 + 2 * FULL_PAIRS + carryOn - pubs - privs - secrets;
-    CHECK(gone == 1 || (gone == 0 && rv != CKR_OK), "One object gone at most");
+    CHECK(gone == !kept, "Object in the store when it is in memory");
     CHECK((destroys[d].objClass == CKO_PUBLIC_KEY || pubs == FULL_PAIRS) &&
           (destroys[d].objClass == CKO_PRIVATE_KEY || privs == FULL_PAIRS) &&
           (destroys[d].objClass == CKO_SECRET_KEY || secrets == 1 + carryOn),
           "Only the destroyed object is gone");
-    CHECK(!carryOn || store_used() == 1 + 2 * (pubs + privs + secrets),
+    CHECK((!carryOn && !kept) ||
+          store_used() == 1 + 2 * (pubs + privs + secrets),
           "No records left behind");
     (void)funcList->C_Finalize(NULL);
     storeLimit = STORE_RECORDS;
@@ -1321,8 +1403,9 @@ static int destroy_fail_run(int d, int i, int j, int full, int empties,
 
 /* A destroy with any one of its changes to the store failing, or with twice
  * any two, leaves a token that loads, with every other key working. The object
- * may be there again. With carryOn, a create and not a reset follows, which
- * finishes the destroy and leaves no record behind. */
+ * is still there, in memory as in the store, unless only its old records could
+ * not be removed. With carryOn, a create and not a reset follows, which leaves
+ * no record behind. */
 static int destroy_fail_test(int full, int empties, int carryOn, int twice)
 {
     CK_SESSION_HANDLE session;
@@ -1372,17 +1455,18 @@ static int write_off_test(void)
 }
 
 /* A change to a key that rewrites its key record too, whose object record then
- * fails, leaves the stored key as it was. */
-static int change_fail_test(void)
+ * fails, leaves the stored key as it was. With destroy of 1 a destroy fails
+ * next, and the create after it still stores the change. */
+static int change_fail_test(int destroy)
 {
     CK_RV rv;
     CK_SESSION_HANDLE session;
-    CK_OBJECT_HANDLE key;
+    CK_OBJECT_HANDLE key, pub;
     CK_ATTRIBUTE tmpl = { CKA_WRAP, &ckTrue, sizeof(ckTrue) };
     StoreRecord* rec;
     byte old[16];
 
-    if (full_store_setup(STORE_RECORDS, &session, &key) != 0)
+    if (full_store_setup(STORE_RECORDS, &session, &pub) != 0)
         return -1;
     CHECK(find_class(session, CKO_SECRET_KEY, -1, &key, 1) == 1, "AES key");
     rec = store_find(WOLFPKCS11_STORE_SYMMKEY, slot, 0);
@@ -1393,16 +1477,25 @@ static int change_fail_test(void)
     /* The change is live, and stored by a later pass. */
     CHECK_RV(rv, "Change the key");
     CHECK(failObjectOpenCnt == 0, "Object record failed");
-    if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
-        return -1;
-
-    CHECK(find_class(session, CKO_SECRET_KEY, -1, &key, 1) == 1, "AES key");
-    rv = funcList->C_SetAttributeValue(session, key, &tmpl, 1);
-    CHECK_RV(rv, "Change the key again");
+    if (destroy) {
+        noRoomType = WOLFPKCS11_STORE_ECCKEY_PRIV;
+        rv = funcList->C_DestroyObject(session, pub);
+        noRoomType = -1;
+        CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
+        rv = gen_aes(session);
+        CHECK_RV(rv, "Create after the failed destroy");
+    }
+    else {
+        if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
+            return -1;
+        CHECK(find_class(session, CKO_SECRET_KEY, -1, &key, 1) == 1, "AES key");
+        rv = funcList->C_SetAttributeValue(session, key, &tmpl, 1);
+        CHECK_RV(rv, "Change the key again");
+    }
     rec = store_find(WOLFPKCS11_STORE_SYMMKEY, slot, 0);
     CHECK(XMEMCMP(old, rec->data + rec->len - sizeof(old), sizeof(old)) != 0,
           "Change rewrites the key record");
-    if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
+    if (reset_and_check(&session, FULL_PAIRS, 1 + destroy) != 0)
         return -1;
     full_store_end();
     return 0;
@@ -1502,8 +1595,8 @@ static int add_undo_test(void)
     return 0;
 }
 
-/* A destroy after one that did not reach storage, which fails as well, leaves
- * the stored token as it was. */
+/* A destroy after one that neither reached storage nor could be undone, which
+ * fails as well, leaves the stored token as it was and its object in place. */
 static int second_destroy_test(void)
 {
     CK_RV rv;
@@ -1522,8 +1615,8 @@ static int second_destroy_test(void)
     CHECK(find_class(session, CKO_SECRET_KEY, -1, &key, 1) == 1, "AES key");
     rv = funcList->C_DestroyObject(session, key);
     CHECK(rv == CKR_FUNCTION_FAILED, "Destroy without room fails");
-    CHECK(find_class(session, CKO_SECRET_KEY, -1, &key, 1) == 0,
-          "Destroyed key gone until the reset");
+    CHECK(find_class(session, CKO_SECRET_KEY, -1, &key, 1) == 1,
+          "Second key still there");
     if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
         return -1;
     full_store_end();
@@ -1552,6 +1645,126 @@ static int unknown_token_test(void)
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed token record fails the create");
     if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
         return -1;
+    full_store_end();
+    return 0;
+}
+
+/* A destroy that can't get the stored token up to date first, after a failed
+ * login count did not reach storage, leaves the object where it was. */
+static int not_ready_destroy_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE pub, key;
+    static byte badPin[] = "not-the-user-pin";
+
+    if (full_store_setup(STORE_RECORDS, &session, &pub) != 0)
+        return -1;
+    rv = gen_aes(session);
+    CHECK_RV(rv, "Create the newest object");
+    rv = funcList->C_Logout(session);
+    CHECK_RV(rv, "Logout");
+    failTokenCnt = 100;
+    rv = funcList->C_Login(session, CKU_USER, badPin, sizeof(badPin) - 1);
+    CHECK(rv == CKR_PIN_INCORRECT, "Login with a wrong PIN");
+    rv = funcList->C_Login(session, CKU_USER, userPin, userPinLen);
+    CHECK_RV(rv, "Login");
+    CHECK(failTokenCnt < 100, "Login count not stored");
+    key = second_aes(session);
+    failTokenCnt = 1;
+    rv = funcList->C_DestroyObject(session, key);
+    CHECK(rv == CKR_FUNCTION_FAILED && failTokenCnt == 0,
+          "Failed token record fails the destroy");
+    CHECK(second_aes(session) == key, "Object still there");
+
+    rv = funcList->C_DestroyObject(session, key);
+    CHECK_RV(rv, "Destroy once the token record can be written");
+    CHECK(store_used() == FULL_RECORDS, "Records of the object gone");
+    if (reset_and_check(&session, FULL_PAIRS, 1) != 0)
+        return -1;
+    full_store_end();
+    return 0;
+}
+
+/* The records a destroy could not remove do not keep their room from a create
+ * of another type of object. When they still can't be removed, a create that
+ * has room works. */
+static int purge_room_test(int fail)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE pub;
+
+    if (full_store_setup(STORE_RECORDS, &session, &pub) != 0)
+        return -1;
+    rv = gen_aes(session);
+    CHECK_RV(rv, "Create the object to destroy");
+    /* Its object record is removed first. */
+    failRemoveAt = removeCnt + 1;
+    rv = funcList->C_DestroyObject(session, second_aes(session));
+    failRemoveAt = -1;
+    CHECK(rv == CKR_FUNCTION_FAILED, "Failed remove fails the destroy");
+    CHECK(store_used() == FULL_RECORDS + 1, "Key record left");
+
+    if (fail)
+        failOpAt = opCnt;
+    else
+        storeLimit = FULL_RECORDS + 2;
+    injectCnt = 0;
+    rv = create_obj(session, "purgeRoom");
+    CHECK_RV(rv, "Create another type of object");
+    CHECK(injectCnt == fail, "Remove failed");
+    CHECK(store_used() == FULL_RECORDS + 2, "Key record removed");
+    if (reset_token(&session) != 0)
+        return -1;
+    CHECK(find_obj(session, "purgeRoom") == 1, "New object after a reset");
+    full_store_end();
+    return 0;
+}
+
+/* A key pair whose private key finds no room is not added. When taking back the
+ * public key fails too, the store still has it, and so has the token in memory.
+ * The change to fail is counted from the start of the call. */
+static int take_back_fail_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE pub;
+    int i, kept, pubs, privs, secrets;
+    int left = 0;
+
+    if (full_store_setup(STORE_RECORDS, &session, &pub) != 0)
+        return -1;
+    (void)funcList->C_Finalize(NULL);
+    CHECK(records_copy(saved, records) == 0, "Save the store");
+
+    for (i = 0, injectCnt = 1; injectCnt != 0; i++) {
+        CHECK(records_copy(records, saved) == 0, "Restore the store");
+        rv = pkcs11_init();
+        CHECK_RV(rv, "Initialize");
+        rv = open_user_session(&session);
+        CHECK_RV(rv, "Open user session");
+        injectCnt = 0;
+        noRoomType = WOLFPKCS11_STORE_ECCKEY_PRIV;
+        failOpAt = opCnt + i;
+        rv = gen_ecc(session, FULL_PAIRS, &pub);
+        failOpAt = -1;
+        noRoomType = -1;
+        CHECK(rv != CKR_OK, "Key pair without room fails");
+        CHECK(check_keys(session, &pubs, &privs, &secrets) == 0, "Keys");
+        kept = pubs - FULL_PAIRS;
+        CHECK((kept == 0 || kept == 1) && privs == FULL_PAIRS && secrets == 1,
+              "At most the public key left");
+        left += kept;
+        if (reset_token(&session) != 0 || check_keys(session, &pubs, &privs,
+                &secrets) != 0) {
+            return -1;
+        }
+        CHECK(pubs == FULL_PAIRS + kept && privs == FULL_PAIRS && secrets == 1,
+              "Same objects after a reset");
+        (void)funcList->C_Finalize(NULL);
+    }
+    CHECK(left > 0, "Taking back the public key failed");
     full_store_end();
     return 0;
 }
@@ -1625,7 +1838,8 @@ static CK_RV hss_find(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE* priv)
 }
 
 /* An HSS key signs after a destroy moved it and the token record of that
- * pass failed to commit, when every other record of the pass committed. */
+ * pass failed to commit, when every other record of the pass committed, and
+ * after the destroy is done again. */
 static int hss_store_test(void)
 {
     CK_RV rv;
@@ -1660,6 +1874,10 @@ static int hss_store_test(void)
           "Key record at the new id removed");
     rv = hss_sign(session, priv);
     CHECK_RV(rv, "HSS sign after the failed pass");
+    rv = destroy_obj(session, "hssOld");
+    CHECK_RV(rv, "Destroy again");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign after the move");
     CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 0) != NULL,
           "Key record stored at the new id");
 
@@ -1767,8 +1985,8 @@ static int hss_clear_remove_test(void)
     rv = funcList->C_DestroyObject(session, privD);
     failRemoveHssId = -1;
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed remove fails the destroy");
-    rv = create_obj(session, "hssClearNew");
-    CHECK_RV(rv, "Create redoes the pass");
+    rv = funcList->C_DestroyObject(session, privD);
+    CHECK_RV(rv, "Destroy again");
     CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) == NULL,
           "Destroyed key's record removed");
     rv = hss_sign(session, privK);
@@ -1819,8 +2037,8 @@ static int hss_read_open_fail_test(void)
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed open fails the move");
     CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 2) != NULL,
           "Key record kept at the old id");
-    rv = create_obj(session, "hssOpenNew");
-    CHECK_RV(rv, "Create redoes the pass");
+    rv = destroy_obj(session, "hssOpenOld");
+    CHECK_RV(rv, "Destroy once the record opens");
     CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 0) != NULL,
           "Key record stored at the new id");
     rv = hss_sign(session, priv);
@@ -1865,11 +2083,15 @@ static int hss_failed_move_keygen_test(void)
     rv = hss_sign(session, priv);
     CHECK_RV(rv, "HSS sign");
 
-    /* A failed commit would only fail the first of the two tries. */
+    /* A failed commit would only fail the first of the two tries. The object
+     * can't be put back on either try, so it is gone from memory. */
     noRoomType = WOLFPKCS11_STORE_HSSKEY_PRIV;
+    failObjectCnt = 2;
     rv = destroy_obj(session, "hssMoveOld");
     noRoomType = -1;
     CHECK(rv == CKR_FUNCTION_FAILED, "No room for its record fails the move");
+    CHECK(failObjectCnt == 0 && find_obj(session, "hssMoveOld") == 0,
+          "Object not put back");
     /* Only the new private key is a token object; it takes id 2. */
     rv = hss_gen(session, 2, CK_FALSE, &privN);
     CHECK_RV(rv, "HSS keygen over the old id");
@@ -2060,13 +2282,13 @@ static int hss_no_room_destroy_test(void)
 
 /* As destroy_fail_test() with HSS keys, each of which has signed once. After
  * the destroy those still there must sign with their next leaf. With carryOn
- * the moved key signs before the reset too. */
+ * they sign before the reset too. */
 static int hss_destroy_fail_test(int kind, int full, int empties, int carryOn)
 {
     CK_RV rv;
     CK_SESSION_HANDLE session;
     CK_OBJECT_HANDLE old = 0, priv = 0;
-    int i, used, injected;
+    int i, used, injected, kept;
 
     if (hss_room_setup(&session) != 0)
         return -1;
@@ -2118,6 +2340,15 @@ static int hss_destroy_fail_test(int kind, int full, int empties, int carryOn)
         storeLimit = STORE_RECORDS;
         if (!injected)
             CHECK_RV(rv, "Destroy");
+        kept = (kind == HSS_FOR_DATA) ? find_obj(session, "hssFail") :
+            find_class(session, CKO_PRIVATE_KEY, 1, &old, 1);
+        CHECK(kept == 0 || (kept == 1 && rv == CKR_FUNCTION_FAILED),
+              "Only a failed destroy keeps the object");
+        if (carryOn && kept && kind != HSS_FOR_DATA) {
+            rv = hss_sign(session, old);
+            CHECK_RV(rv, "Kept key signs");
+            CHECK(hssLeaf == 1, "Next leaf of the kept key used");
+        }
         hssLeaf = 0;
         if (carryOn && kind != DATA_FOR_HSS) {
             CHECK(find_class(session, CKO_PRIVATE_KEY, 2, &priv, 1) == 1,
@@ -2138,15 +2369,13 @@ static int hss_destroy_fail_test(int kind, int full, int empties, int carryOn)
         else if (hss_reset_and_sign(&session, 2, &priv) != 0) {
             return -1;
         }
-        if (kind == HSS_FOR_DATA) {
-            CHECK(rv != CKR_OK || carryOn || injected ||
-                  find_obj(session, "hssFail") == 0, "Object gone");
-        }
-        else if (find_class(session, CKO_PRIVATE_KEY, 1, &old, 1) == 1) {
-            CHECK(injected && !carryOn, "Destroyed key is back");
+        CHECK(kept == ((kind == HSS_FOR_DATA) ? find_obj(session, "hssFail") :
+              find_class(session, CKO_PRIVATE_KEY, 1, &old, 1)),
+              "Object in the store when it is in memory");
+        if (kept && kind != HSS_FOR_DATA) {
             rv = hss_sign(session, old);
-            CHECK_RV(rv, "Destroyed key signs");
-            CHECK(hssLeaf == 1, "Next leaf of the destroyed key used");
+            CHECK_RV(rv, "Kept key signs after a reset");
+            CHECK(hssLeaf == 1 + carryOn, "Next leaf of the kept key used");
         }
         (void)funcList->C_Finalize(NULL);
     }
@@ -2216,8 +2445,8 @@ static int hss_retire_fail_test(int hss, int lost, int empties)
 
 /* A destroyed HSS key that is put back over the key that replaced it has the
  * state of its last record, also when memory is behind that, or none when the
- * record is lost. */
-static int hss_put_back_test(int lost)
+ * record is lost, before a reset as after it. */
+static int hss_put_back_test(int lost, int reset)
 {
     CK_RV rv;
     CK_SESSION_HANDLE session;
@@ -2243,10 +2472,10 @@ static int hss_put_back_test(int lost)
     failTokenCnt = 1;
     rv = funcList->C_DestroyObject(session, old);
     CHECK(rv == CKR_FUNCTION_FAILED, "Failed token record fails the destroy");
-    if (reset_token(&session) != 0)
+    if (reset && reset_token(&session) != 0)
         return -1;
     CHECK(find_class(session, CKO_PRIVATE_KEY, 1, &old, 1) == 1,
-          "Destroyed key is back");
+          "Destroyed key still there");
     rv = hss_sign(session, old);
     if (lost) {
         CHECK(rv == CKR_DEVICE_ERROR, "Key with a lost record does not sign");
@@ -2259,6 +2488,76 @@ static int hss_put_back_test(int lost)
     rv = hss_sign(session, priv);
     CHECK_RV(rv, "Moved key signs");
     CHECK(hssLeaf == 0, "First leaf of the moved key used");
+    full_store_end();
+    return 0;
+}
+
+/* A failed destroy leaves no copy of the moved HSS key's state behind, even
+ * when a remove fails as it is undone. */
+static int hss_undo_remove_fail_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv;
+    int used;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = create_obj(session, "hssUndoOld");
+    CHECK_RV(rv, "Create the object at id 0");
+    rv = hss_gen(session, 1, CK_FALSE, &priv);
+    CHECK_RV(rv, "HSS keygen");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+    used = store_used();
+
+    injectCnt = 0;
+    failTokenCnt = 1;
+    failRemoveAt = removeCnt;
+    rv = destroy_obj(session, "hssUndoOld");
+    failRemoveAt = -1;
+    CHECK(rv == CKR_FUNCTION_FAILED, "Failed token record fails the destroy");
+    CHECK(injectCnt == 2, "Remove failed too");
+    CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 0) == NULL,
+          "No state left at the freed id");
+    CHECK(store_used() == used, "Failed destroy leaves no record");
+    CHECK(find_obj(session, "hssUndoOld") == 1, "Object still there");
+    if (hss_reset_and_sign(&session, 1, &priv) != 0)
+        return -1;
+    full_store_end();
+    return 0;
+}
+
+/* A destroy of an HSS key whose record can't be read, so that the state in it
+ * could not be put back, stores nothing and leaves the key as it was. */
+static int hss_unread_destroy_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv;
+    int ops;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = hss_gen(session, 1, CK_FALSE, &priv);
+    CHECK_RV(rv, "HSS keygen");
+    rv = create_obj(session, "hssUnread");
+    CHECK_RV(rv, "Create the object that is moved");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+
+    ops = opCnt;
+    failReadOpenHssId = 0;
+    rv = funcList->C_DestroyObject(session, priv);
+    failReadOpenHssId = -1;
+    CHECK(rv == CKR_FUNCTION_FAILED, "Failed open fails the destroy");
+    CHECK(opCnt == ops, "Nothing stored");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign after the failed destroy");
+    CHECK(hssLeaf == 1, "Next leaf used");
+    if (hss_reset_and_sign(&session, 1, &priv) != 0)
+        return -1;
+    CHECK(find_obj(session, "hssUnread") == 1, "Other object still there");
     full_store_end();
     return 0;
 }
@@ -2343,6 +2642,10 @@ static int xmss_store_test(void)
           "Key record at the new id removed");
     rv = xmss_sign(session, priv);
     CHECK_RV(rv, "XMSS sign after the failed pass");
+    rv = destroy_obj(session, "xmssOld");
+    CHECK_RV(rv, "Destroy again");
+    rv = xmss_sign(session, priv);
+    CHECK_RV(rv, "XMSS sign after the move");
     CHECK(store_find(WOLFPKCS11_STORE_XMSSKEY_PRIV, slot, 0) != NULL,
           "Key record stored at the new id");
     CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 0) == NULL,
@@ -2396,11 +2699,15 @@ int main(int argc, char* argv[])
     if (ret == 0)
         ret = no_room_destroy_test(1);
     if (ret == 0)
+        ret = finalize_fail_test();
+    if (ret == 0)
         ret = token_record_fail_test();
     if (ret == 0)
         ret = write_off_test();
     if (ret == 0)
-        ret = change_fail_test();
+        ret = change_fail_test(0);
+    if (ret == 0)
+        ret = change_fail_test(1);
 #ifdef WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT
     if (ret == 0)
         ret = grow_fail_test();
@@ -2413,6 +2720,14 @@ int main(int argc, char* argv[])
         ret = unknown_token_test();
     if (ret == 0)
         ret = second_destroy_test();
+    if (ret == 0)
+        ret = not_ready_destroy_test();
+    if (ret == 0)
+        ret = purge_room_test(0);
+    if (ret == 0)
+        ret = purge_room_test(1);
+    if (ret == 0)
+        ret = take_back_fail_test();
     for (i = 0; ret == 0 && i < 8; i++)
         ret = destroy_fail_test(i & 1, (i >> 1) & 1, i >> 2, 0);
     if (ret == 0)
@@ -2442,10 +2757,12 @@ int main(int argc, char* argv[])
         ret = hss_no_room_destroy_test();
     for (i = 0; ret == 0 && i < 6; i++)
         ret = hss_retire_fail_test(i % 3 != 0, i % 3 == 2, i / 3);
+    for (i = 0; ret == 0 && i < 4; i++)
+        ret = hss_put_back_test(i & 1, i >> 1);
     if (ret == 0)
-        ret = hss_put_back_test(0);
+        ret = hss_undo_remove_fail_test();
     if (ret == 0)
-        ret = hss_put_back_test(1);
+        ret = hss_unread_destroy_test();
     for (i = 0; ret == 0 && i < 24; i++)
         ret = hss_destroy_fail_test(i % 3, (i / 3) & 1, (i / 6) & 1, i / 12);
 #endif

@@ -327,15 +327,18 @@ must do when the store is full.
 
 A custom store writes the records of a token one at a time, not as a unit:
 
-- When `C_DestroyObject` fails, the object is gone until the token is loaded
-  again, but can be back after that. A later store tries again to finish the
-  destroy. If that fails too, the token may not load.
+- When `C_DestroyObject` can't store the token without the object, the object
+  stays and its records are put back. If they can't be put back, the object is
+  gone until the token is loaded again, but can be back after that. A later
+  store tries again to finish the destroy. If it can't, the token may not load.
+- A key pair generation that fails can leave the public key on the token, when
+  the store fails to remove it again.
 - Losing power during `C_DestroyObject` can leave a token that does not load.
 - Records that a reset in the middle of a create or destroy leaves past the
   last object are removed by the next create or destroy. A record left at the
   id of an object of another type can stay. It only takes up room.
 
-The first two also apply to `WOLFPKCS11_TPM_STORE`, which does not look for
+The first three also apply to `WOLFPKCS11_TPM_STORE`, which does not look for
 records left behind.
 
 #### Define WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT

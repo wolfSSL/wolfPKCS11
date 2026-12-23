@@ -666,7 +666,8 @@ typedef struct WP11_Token {
     WP11_Object* storeUnstoreObj;      /* Object a destroy removes            */
     WP11_Object* storeUnstoreMoved;    /* Object moved into the freed id      */
     int storeUnstoreId;                /* Store id of the destroyed object    */
-    int storeUnstoreRet;               /* Result of removing its records      */
+    int storeUnstoreRet;               /* Result of removing its records, or
+                                        * WP11_OBJECT_STILL_STORED            */
     byte storeUnstorePending;          /* Records to remove after the pass    */
     word64 storeGen;                   /* Committed store passes when loaded  */
     byte storeGenKnown;                /* storeGen was read from storage      */

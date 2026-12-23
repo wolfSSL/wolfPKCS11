@@ -2225,7 +2225,8 @@ static CK_RV RefreshForObject(WP11_Session* session, CK_OBJECT_HANDLE hObject)
 
 /**
  * Take back an object that a failing call added. Other sessions may already
- * use it, so it is discarded like a destroyed object.
+ * use it, so it is discarded like a destroyed object. One that a store without
+ * a batch fails to let go of stays on the token.
  *
  * @param  session  [in]      Session the call is made on.
  * @param  obj      [in]      Object the call added.
@@ -2247,6 +2248,8 @@ static void RemoveAddedObject(WP11_Session* session, WP11_Object* obj,
                 break;
             continue;
         }
+        if (ret == WP11_OBJECT_STILL_STORED)
+            break;
         WP11_Slot_DiscardObject(slot, obj);
         /* A refused pass removed it only in memory, so load and retry. */
         if (ret != BAD_STATE_E || WP11_Slot_Refresh(slot) != 0 ||
@@ -3250,6 +3253,12 @@ static CK_RV wp11_C_DestroyObject(CK_SESSION_HANDLE hSession,
          * C_DestroyObject on the same shared token-object handle). That thread
          * owns the free; do not touch the object again. */
         rv = CKR_OBJECT_HANDLE_INVALID;
+        WOLFPKCS11_LEAVE("C_DestroyObject", rv);
+        return rv;
+    }
+    if (ret == WP11_OBJECT_STILL_STORED) {
+        /* A store failure that was undone; object left in place. */
+        rv = CKR_FUNCTION_FAILED;
         WOLFPKCS11_LEAVE("C_DestroyObject", rv);
         return rv;
     }
