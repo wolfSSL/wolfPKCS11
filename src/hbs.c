@@ -509,8 +509,8 @@ static WP11_Object* wp11_Token_ObjectAt(WP11_Token* token, int id)
 }
 
 /* Take over the record at the id o was last stored at when it is further on
- * than memory, so a store pass never writes an older state. */
-static int wp11_Stateful_Adopt(WP11_Object* o, int storeType, int tokenId,
+ * than memory. */
+static int wp11_Stateful_AdoptHome(WP11_Object* o, int storeType, int tokenId,
     int* adopted)
 {
     int ret;
@@ -518,18 +518,10 @@ static int wp11_Stateful_Adopt(WP11_Object* o, int storeType, int tokenId,
     int storedLen = 0;
     WP11_StatefulRec mem;
     WP11_StatefulRec disk;
-    WP11_Object* owner;
 
     *adopted = 0;
     if (o->statefulHomeId <= 0 ||
             wp11_Stateful_Parse(o->keyData, (word32)o->keyDataLen, &mem) != 0) {
-        return 0;
-    }
-    /* Without a batch another key may already have written over the record. */
-    owner = wp11_Token_ObjectAt(&o->slot->token, o->statefulHomeId - 1);
-    if (!wp11_storage_atomic() && owner != NULL && owner != o &&
-            wp11_Stateful_IsKey(owner) &&
-            wp11_Stateful_StoreType(owner) == storeType) {
         return 0;
     }
     /* The record must be there: without it a newer state may be missed. */
@@ -548,6 +540,23 @@ static int wp11_Stateful_Adopt(WP11_Object* o, int storeType, int tokenId,
     }
     XFREE(stored, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     return ret;
+}
+
+/* As wp11_Stateful_AdoptHome(), so a store pass never writes an older state. */
+static int wp11_Stateful_Adopt(WP11_Object* o, int storeType, int tokenId,
+    int* adopted)
+{
+    WP11_Object* owner;
+
+    *adopted = 0;
+    /* Without a batch another key may already have written over the record. */
+    owner = wp11_Token_ObjectAt(&o->slot->token, o->statefulHomeId - 1);
+    if (!wp11_storage_atomic() && owner != NULL && owner != o &&
+            wp11_Stateful_IsKey(owner) &&
+            wp11_Stateful_StoreType(owner) == storeType) {
+        return 0;
+    }
+    return wp11_Stateful_AdoptHome(o, storeType, tokenId, adopted);
 }
 
 /* Re-seal o's key data to its policy and the token key, from the token key
@@ -635,7 +644,8 @@ static int wp11_Stateful_Retire(WP11_Object* o, int storeType, int tokenId,
     }
     ret = wp11_Stateful_ReadStored(storeType, tokenId, oldId, &stored,
         &storedLen);
-    if (ret == NOT_AVAILABLE_E)
+    /* A missing record has no state, nor has one a failed overwrite damaged. */
+    if (wp11_Stateful_Damaged(ret))
         return 0;
     if (ret == 0 &&
             wp11_Stateful_Parse(stored, (word32)storedLen, &disk) == 0 &&
@@ -643,6 +653,88 @@ static int wp11_Stateful_Retire(WP11_Object* o, int storeType, int tokenId,
         ret = wp11_Stateful_WriteDead(storeType, tokenId, oldId);
     }
     XFREE(stored, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    return ret;
+}
+
+/* Get ready to store o at objId in a store without a batch. A key that moves
+ * there has its record at the old id overwritten once the new one is written,
+ * so its key record must be the last one stored: *keyLast is set. A record
+ * with no state is made for it when there is none, so a full store refuses
+ * before any record in use is overwritten. */
+int wp11_Stateful_Reserve(WP11_Object* o, int tokenId, int objId, int* keyLast)
+{
+    int ret;
+    int storeType = wp11_Stateful_StoreType(o);
+    byte* rec = NULL;
+    int recLen = 0;
+
+    if (o->statefulOldId <= 0 &&
+            (o->statefulHomeId <= 0 || o->statefulHomeId == objId + 1)) {
+        return 0;
+    }
+    *keyLast = 1;
+    if (o->keyData == NULL)
+        return 0;
+
+    ret = wp11_Stateful_ReadStored(storeType, tokenId, objId, &rec, &recLen);
+    XFREE(rec, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    /* A record that can't be read still has room to be written. */
+    if (ret != NOT_AVAILABLE_E)
+        return 0;
+
+    rec = (byte*)XMALLOC((size_t)o->keyDataLen, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    if (rec == NULL)
+        return MEMORY_E;
+    XMEMSET(rec, 0, (size_t)o->keyDataLen);
+    ret = wp11_Stateful_Write(storeType, tokenId, objId, rec,
+        (word32)o->keyDataLen);
+    XFREE(rec, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    return ret;
+}
+
+/* Take the state of o, which a destroy removes, from its record, so that the
+ * record can be replaced and storing o writes it again. A record that is
+ * missing, damaged or can't be read has no state to keep, and as memory may be
+ * behind it, storing o then leaves no state either. Fails, with o unchanged,
+ * only when memory runs out. */
+int wp11_Stateful_Detach(WP11_Object* o, int tokenId)
+{
+    int ret;
+    int adopted = 0;
+
+    ret = wp11_Stateful_AdoptHome(o, wp11_Stateful_StoreType(o), tokenId,
+        &adopted);
+    if (ret != 0 && ret != MEMORY_E) {
+        XFREE(o->keyData, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        o->keyData = NULL;
+        o->keyDataLen = 0;
+        ret = 0;
+    }
+    if (ret == 0)
+        o->statefulHomeId = 0;
+    return ret;
+}
+
+/* Write the state of o at objId again, where the stored token names it, when a
+ * pass that then failed moved it from there. */
+int wp11_Stateful_MoveBack(WP11_Object* o, int tokenId, int objId)
+{
+    int ret = 0;
+
+    if (o->statefulHomeId == objId + 1)
+        return 0;
+    if (o->statefulHomeNext > 0) {
+        /* Memory has the newest state. What is left at objId if this fails is
+         * for the next pass to overwrite. */
+        o->statefulHomeId = 0;
+        o->statefulOldId = objId + 1;
+        ret = wp11_Stateful_Write(wp11_Stateful_StoreType(o), tokenId, objId,
+            o->keyData, (word32)o->keyDataLen);
+    }
+    if (ret == 0) {
+        o->statefulHomeId = objId + 1;
+        o->statefulOldId = 0;
+    }
     return ret;
 }
 
@@ -928,15 +1020,23 @@ static int wp11_Stateful_Store(WP11_Object* object, int tokenId, int objId,
     }
     if (ret == 0) {
         oldHome = object->statefulHomeId;
-        /* Without a store batch the record is committed already. */
-        if (!wp11_storage_atomic())
+        /* Without a store batch the record is committed already. The old one
+         * is remembered until its state is overwritten. */
+        if (!wp11_storage_atomic()) {
+            if (oldHome <= 0 || oldHome == objId + 1)
+                oldHome = object->statefulOldId;
+            object->statefulOldId = oldHome;
             object->statefulHomeId = objId + 1;
+            object->statefulHomeNext = objId + 1;
+        }
         if (oldHome > 0 && oldHome != objId + 1) {
             ret = wp11_Stateful_Retire(object, storeType, tokenId,
                 oldHome - 1);
         }
-        if (ret == 0)
+        if (ret == 0) {
             object->statefulHomeNext = objId + 1;
+            object->statefulOldId = 0;
+        }
     }
     /* The store pass reads NOT_AVAILABLE_E as storage turned off. */
     if (ret == NOT_AVAILABLE_E)

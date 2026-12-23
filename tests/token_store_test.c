@@ -1124,6 +1124,7 @@ static void test_record_cut_in_issuer(void)
 #ifdef TOKEN_STORE_TPM_TEST
 #include <time.h>
 #include <wolftpm/tpm2.h>
+#include <wolftpm/tpm2_wrap.h>
 
 /* Debug-only hooks exported by libwolfpkcs11. */
 #ifdef __cplusplus
@@ -1519,6 +1520,216 @@ static void test_tpm_init_token_removes_records(void)
         CHECK_TRUE(count_token_nv(slot) == 0, "no object NV records are left");
     funcList->C_Finalize(NULL);
 }
+
+/* Not on a real TPM, as these use up its NV space. */
+#ifdef WOLFTPM_SWTPM
+#if !defined(WOLFPKCS11_TPM_AUTH_TYPE) || WOLFPKCS11_TPM_AUTH_TYPE == 1
+    #define FILL_NV_AUTH    TPM_RH_OWNER
+#else
+    #define FILL_NV_AUTH    TPM_RH_PLATFORM
+#endif
+/* The NV indices that use up the space come after those of the store. */
+#define FILL_NV_BASE        (WOLFPKCS11_TPM_NV_BASE + 0x300000)
+#define FILL_NV_CNT_MAX     1000
+#define FILL_NV_SZ          1024
+
+/* Define an NV index, or remove it with a size of 0. */
+static TPM_RC set_index(TPM_HANDLE nvIndex, word32 sz)
+{
+    TPM_RC rc;
+    TPM2_AUTH_SESSION session[MAX_SESSION_NUM];
+    TPM2_AUTH_SESSION* libSession;
+    TPM2_CTX* ctx = TPM2_GetActiveCtx();
+    NV_DefineSpace_In def;
+    NV_UndefineSpace_In undef;
+    word32 attributes = 0;
+
+    /* The library is not initialized. */
+    if (ctx == NULL)
+        return TPM_RC_INITIALIZE;
+    /* An empty password, without touching the sessions of the library. */
+    libSession = ctx->session;
+    XMEMSET(session, 0, sizeof(session));
+    session[0].sessionHandle = TPM_RS_PW;
+    (void)TPM2_SetSessionAuth(session);
+    if (sz == 0) {
+        XMEMSET(&undef, 0, sizeof(undef));
+        undef.authHandle = FILL_NV_AUTH;
+        undef.nvIndex = nvIndex;
+        rc = TPM2_NV_UndefineSpace(&undef);
+    }
+    else {
+        (void)wolfTPM2_GetNvAttributesTemplate(FILL_NV_AUTH, &attributes);
+        XMEMSET(&def, 0, sizeof(def));
+        def.authHandle = FILL_NV_AUTH;
+        def.publicInfo.nvPublic.nvIndex = nvIndex;
+        def.publicInfo.nvPublic.nameAlg = TPM_ALG_SHA256;
+        def.publicInfo.nvPublic.attributes = attributes;
+        def.publicInfo.nvPublic.dataSize = (UINT16)sz;
+        rc = TPM2_NV_DefineSpace(&def);
+    }
+    (void)TPM2_SetSessionAuth(libSession);
+    return rc;
+}
+
+/* Get the size of an NV index, or -1 when it is not defined. */
+static int index_size(TPM_HANDLE nvIndex)
+{
+    NV_ReadPublic_In in;
+    static NV_ReadPublic_Out out;
+
+    XMEMSET(&in, 0, sizeof(in));
+    in.nvIndex = nvIndex;
+    if (TPM2_NV_ReadPublic(&in, &out) != TPM_RC_SUCCESS)
+        return -1;
+    return out.nvPublic.nvPublic.dataSize;
+}
+
+/* Remove the NV indices of fill_nv(). */
+static void free_nv(void)
+{
+    int num = 0;
+
+    while (num < FILL_NV_CNT_MAX && set_index(FILL_NV_BASE + num, 0) == 0)
+        num++;
+}
+
+/* Use up the NV space of the TPM, so that no record can be added or grow.
+ * Returns 1 on success. */
+static int fill_nv(void)
+{
+    TPM_RC rc = TPM_RC_SUCCESS;
+    int num = 0;
+    word32 sz;
+
+    /* An earlier run that was cut short may have left some. */
+    free_nv();
+    for (sz = FILL_NV_SZ; sz > 0; sz /= 2) {
+        while (num < FILL_NV_CNT_MAX &&
+                (rc = set_index(FILL_NV_BASE + num, sz)) == 0) {
+            num++;
+        }
+        if (rc != TPM_RC_NV_SPACE)
+            return 0;
+    }
+    /* The space left is less than an index takes up besides its data. Make the
+     * first one larger by that. */
+    if (set_index(FILL_NV_BASE, 0) != TPM_RC_SUCCESS)
+        return 0;
+    for (sz = 2 * FILL_NV_SZ; sz >= FILL_NV_SZ; sz--) {
+        rc = set_index(FILL_NV_BASE, sz);
+        if (rc != TPM_RC_NV_SPACE)
+            break;
+    }
+    return rc == TPM_RC_SUCCESS;
+}
+
+/* With no NV space left, a destroy makes room for the record of another type
+ * that the object it moves needs. Only the TPM's error for that, passed on as
+ * a full store, makes it do so. */
+static void test_tpm_full_destroy_makes_room(void)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE old, obj;
+    CK_OBJECT_CLASS dataClass = CKO_DATA;
+    static byte value[300];
+    static char label[] = "tpm-full-old";
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS, &dataClass, sizeof(dataClass) },
+        { CKA_TOKEN, &ckTrue,    sizeof(ckTrue)    },
+        { CKA_LABEL, label,      sizeof(label) - 1 },
+        { CKA_VALUE, value,      sizeof(value)     },
+    };
+
+    printf("\n--- destroy in a full TPM makes room for the moved object ---\n");
+    rv = token_setup(&slot);
+    CHECK_RV(rv, "token setup", CKR_OK);
+    if (rv == CKR_OK)
+        rv = user_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = funcList->C_CreateObject(session, tmpl,
+            sizeof(tmpl) / sizeof(*tmpl), &old);
+    if (rv == CKR_OK)
+        rv = create_private_token_secret(session, "tpm-full-moved", &obj);
+    CHECK_RV(rv, "create token objects", CKR_OK);
+    if (rv == CKR_OK) {
+        CHECK_TRUE(fill_nv(), "use up the NV space");
+        rv = funcList->C_DestroyObject(session, old);
+        CHECK_RV(rv, "destroy in a full TPM", CKR_OK);
+        /* As after a reset: C_Finalize stores nothing. */
+        (void)WP11_Test_StoreWriteFailAfter(0);
+        close_session(session);
+        session = CK_INVALID_HANDLE;
+        rv = reload_stored(slot, &session);
+        CHECK_RV(rv, "reload token", CKR_OK);
+    }
+    if (rv == CKR_OK) {
+        CHECK_TRUE(count_label(session, label) == 0, "destroyed object gone");
+        CHECK_TRUE(private_secret_usable(session, "tpm-full-moved"),
+                   "moved key still usable");
+    }
+    free_nv();
+    close_session(session);
+    funcList->C_Finalize(NULL);
+}
+
+/* A create whose larger token record finds no NV space, after the smaller one
+ * was removed for it, puts that back. */
+static void test_tpm_full_token_record_kept(void)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE obj;
+    TPM_HANDLE tokenIndex;
+    int size = 0;
+
+    printf("\n--- token record that can't grow in a full TPM is kept ---\n");
+    rv = token_setup(&slot);
+    CHECK_RV(rv, "token setup", CKR_OK);
+    if (rv == CKR_OK)
+        rv = user_session(slot, &session);
+    if (rv == CKR_OK)
+        rv = create_private_token_secret(session, "tpm-full-keep", &obj);
+    /* An earlier test may have left a larger index than this token needs. The
+     * next create defines it again. */
+    tokenIndex = WOLFPKCS11_TPM_NV_BASE + ((TPM_HANDLE)slot << 8);
+    if (rv == CKR_OK && set_index(tokenIndex, 0) != TPM_RC_SUCCESS)
+        rv = CKR_DEVICE_ERROR;
+    if (rv == CKR_OK)
+        rv = create_private_token_secret(session, "tpm-full-more", &obj);
+    CHECK_RV(rv, "create stored token objects", CKR_OK);
+    if (rv == CKR_OK) {
+        size = index_size(tokenIndex);
+        CHECK_TRUE(fill_nv(), "use up the NV space");
+        rv = create_private_token_secret(session, "tpm-full-new", &obj);
+        CHECK_TRUE(rv != CKR_OK, "create fails in a full TPM");
+        (void)WP11_Test_StoreWriteFailAfter(0);
+        close_session(session);
+        session = CK_INVALID_HANDLE;
+        rv = reload_stored(slot, &session);
+        CHECK_RV(rv, "reload token", CKR_OK);
+    }
+    if (rv == CKR_OK) {
+        CHECK_TRUE(private_secret_usable(session, "tpm-full-keep") &&
+                   private_secret_usable(session, "tpm-full-more"),
+                   "stored keys still usable");
+        CHECK_TRUE(count_label(session, "tpm-full-new") == 0,
+                   "failed create not stored");
+    }
+    free_nv();
+    if (rv == CKR_OK) {
+        rv = create_private_token_secret(session, "tpm-full-new", &obj);
+        CHECK_RV(rv, "create once there is NV space", CKR_OK);
+        CHECK_TRUE(size > 0 && index_size(tokenIndex) > size,
+                   "token record had to grow");
+    }
+    close_session(session);
+    funcList->C_Finalize(NULL);
+}
+#endif /* WOLFTPM_SWTPM */
 
 #endif /* TOKEN_STORE_TPM_TEST */
 
@@ -6101,6 +6312,10 @@ static int run_tests(void)
     test_record_overflow_reports_failure();
     test_tpm_unreadable_token_record();
     test_tpm_init_token_removes_records();
+#ifdef WOLFTPM_SWTPM
+    test_tpm_full_destroy_makes_room();
+    test_tpm_full_token_record_kept();
+#endif
     test_load_fails_on_read_error();
 #endif
     pkcs11_unload();
