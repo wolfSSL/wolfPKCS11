@@ -44,6 +44,8 @@
 
 WP11_LOCAL int wp11_Stateful_IsKey(WP11_Object* object);
 WP11_LOCAL int wp11_Stateful_OnDevice(WP11_Object* object);
+WP11_LOCAL void wp11_Stateful_FindCopies(WP11_Token* token);
+WP11_LOCAL int wp11_Stateful_ClearCopies(WP11_Object* o);
 WP11_LOCAL void wp11_Stateful_StoreDone(WP11_Token* token, int committed);
 WP11_LOCAL int wp11_Stateful_Reserve(WP11_Object* o, int tokenId, int objId,
                                      int* keyLast);

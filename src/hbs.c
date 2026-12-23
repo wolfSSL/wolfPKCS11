@@ -611,6 +611,11 @@ static int wp11_Stateful_ClearAt(WP11_Object* o, int tokenId, int objId)
             (CK_ULONG)tokenId, (CK_ULONG)objId);
         if (ret == NOT_AVAILABLE_E)
             ret = 0;
+        /* A store that can't remove the record may still overwrite it. */
+        if (ret != 0) {
+            ret = wp11_Stateful_WriteDead(wp11_Stateful_StoreType(o), tokenId,
+                objId);
+        }
         if (ret == 0)
             o->statefulHomeId = objId + 1;
     }
@@ -751,6 +756,126 @@ void wp11_Stateful_StoreDone(WP11_Token* token, int committed)
         }
         o->statefulHomeNext = 0;
     }
+}
+
+/* Whether o's record is known to be sealed under another policy than o's, so
+ * that o can't sign with it. */
+static int wp11_Stateful_OtherPolicy(WP11_Object* o, const WP11_StatefulRec* r)
+{
+    byte policy[WC_SHA256_DIGEST_SIZE];
+
+    return wp11_Stateful_Policy(o, policy) == 0 &&
+        (r->policyLen != sizeof(policy) ||
+         XMEMCMP(r->policy, policy, sizeof(policy)) != 0);
+}
+
+/* Let one object sign for each stateful key of a token that was just loaded.
+ *
+ * Without a batch, a destroy that moves a key writes its records at the new id
+ * before it overwrites the old state. A reset in between leaves two objects
+ * with one handle that would sign with the same leaves. The object whose state
+ * is further on signs. When they are equal, one whose policy is not its
+ * record's does not, and otherwise the one an earlier load picked does, or else
+ * the newest. Storage is left alone here: the states are not authenticated yet,
+ * and another process may be in the middle of the move. */
+void wp11_Stateful_FindCopies(WP11_Token* token)
+{
+    WP11_Object* a;
+    WP11_Object* b;
+    WP11_Object* drop;
+    WP11_StatefulRec recA;
+    WP11_StatefulRec recB;
+    int hasA;
+    int hasB;
+    int otherA;
+
+    if (wp11_storage_atomic())
+        return;
+
+    for (a = token->object; a != NULL; a = a->next) {
+        hasA = wp11_Stateful_IsKey(a) && wp11_Stateful_Parse(a->keyData,
+            (word32)a->keyDataLen, &recA) == 0;
+        for (b = a->next; b != NULL; b = b->next) {
+            hasB = wp11_Stateful_IsKey(b) && wp11_Stateful_Parse(b->keyData,
+                (word32)b->keyDataLen, &recB) == 0;
+            /* A moved key of another type keeps its handle. */
+            drop = (hasB && !hasA && wp11_Stateful_IsKey(a)) ? a : b;
+            /* A device holds the state of its keys itself. */
+            if (hasA && hasB && recA.kind == WP11_STATEFUL_KIND_SEALED &&
+                    wp11_Stateful_SameKey(&recA, &recB)) {
+                otherA = wp11_Stateful_OtherPolicy(a, &recA);
+                if (recA.count != recB.count) {
+                    if (recB.count > recA.count)
+                        drop = a;
+                }
+                else if (otherA != wp11_Stateful_OtherPolicy(b, &recB)) {
+                    if (otherA)
+                        drop = a;
+                }
+                /* An earlier load gave the other one a new, higher handle. */
+                else if (b->handle < a->handle) {
+                    drop = a;
+                }
+                drop->statefulCopy = 1;
+            }
+            /* The handle must find the key that signs, wherever it moves. */
+            if (a->handle == b->handle && token->nextObjId <= OBJ_ID_MAX)
+                drop->handle = OBJ_HANDLE(1, token->nextObjId++);
+        }
+    }
+}
+
+/* Clear the states that copies of o's key hold, before o uses a leaf or is
+ * destroyed. When o's own state did not unseal, one that is not behind it is
+ * kept, as it may be the only good one. Fails before a login, when that is not
+ * known yet. Caller holds the token lock, for writing or with the state
+ * lock. */
+int wp11_Stateful_ClearCopies(WP11_Object* o)
+{
+    int ret = 0;
+    WP11_Token* token = &o->slot->token;
+    WP11_Object* copy;
+    WP11_StatefulRec rec;
+    WP11_StatefulRec recCopy;
+    int unsealed = (o->statefulState & (WP11_STATEFUL_VALID |
+        WP11_STATEFUL_EXHAUSTED)) != 0;
+    int id;
+
+    for (copy = token->object; copy != NULL; copy = copy->next) {
+        if (copy->statefulCopy)
+            break;
+    }
+    if (copy == NULL || o->statefulCopy)
+        return 0;
+
+    /* Stored ids must match the object list. */
+    ret = wp11_Token_StoreIfDirty(o->slot);
+    if (ret != 0 || wp11_Stateful_Parse(o->keyData, (word32)o->keyDataLen,
+            &rec) != 0) {
+        return ret;
+    }
+    id = token->objCnt - 1;
+    for (copy = token->object; copy != NULL; copy = copy->next, id--) {
+        if (!copy->statefulCopy ||
+                wp11_Stateful_Parse(copy->keyData, (word32)copy->keyDataLen,
+                    &recCopy) != 0 ||
+                !wp11_Stateful_SameKey(&rec, &recCopy)) {
+            continue;
+        }
+        if (!unsealed && !wp11_Token_KeySet(token)) {
+            ret = BAD_STATE_E;
+            break;
+        }
+        if (!unsealed && recCopy.count >= rec.count)
+            continue;
+        ret = wp11_Stateful_ClearAt(copy, (int)o->slot->id, id);
+        if (ret != 0)
+            break;
+        XFREE(copy->keyData, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        copy->keyData = NULL;
+        copy->keyDataLen = 0;
+    }
+    return ret;
 }
 
 int wp11_Stateful_OnDevice(WP11_Object* object)
@@ -1089,6 +1214,9 @@ static int wp11_Stateful_Sign(const WP11_StatefulOps* ops, unsigned char* data,
     /* The record matches the policy only once a policy change is stored. */
     if (ret == 0 && priv->unbound)
         ret = NOT_AVAILABLE_E;
+    /* Another object signs with this key. */
+    if (ret == 0 && priv->statefulCopy)
+        ret = NOT_AVAILABLE_E;
     if (ret == 0) {
         objId = wp11_Token_ObjectId(token, priv);
         if (objId < 0)
@@ -1125,6 +1253,9 @@ static int wp11_Stateful_Sign(const WP11_StatefulOps* ops, unsigned char* data,
         ret = wp11_storage_check_durable(wp11_Stateful_StoreType(priv),
             (CK_ULONG)priv->slot->id, (CK_ULONG)objId);
     }
+    /* The state was unsealed, so the others are not needed any more. */
+    if (ret == 0 && wp11_Stateful_ClearCopies(priv) != 0)
+        ret = NOT_AVAILABLE_E;
 #ifdef WOLFPKCS11_HSS_DEVICE
     /* Another process may have destroyed or moved the key. */
     if (ret == 0 && (priv->statefulState & WP11_STATEFUL_DEVICE)) {
@@ -1187,6 +1318,8 @@ static int wp11_Stateful_SigsLeft(const WP11_StatefulOps* ops,
     word64 used, total;
 
     *remaining = 0;
+    if (key->statefulCopy)
+        return NOT_AVAILABLE_E;
     if (key->statefulState & WP11_STATEFUL_EXHAUSTED)
         return 0;
     if ((key->statefulState & WP11_STATEFUL_VALID) == 0 ||

@@ -8886,7 +8886,7 @@ static int wp11_KeyBufSet(const byte* key, size_t len)
  * @param  token  [in]  Token.
  * @return  1 when any byte of the key is set, 0 otherwise.
  */
-static int wp11_Token_KeySet(const WP11_Token* token)
+int wp11_Token_KeySet(const WP11_Token* token)
 {
     return wp11_KeyBufSet(token->key, sizeof(token->key));
 }
@@ -9318,6 +9318,10 @@ static int wp11_Token_Load(WP11_Slot* slot, int tokenId, WP11_Token* token,
             object = object->next;
         }
 
+    #ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+        if (ret == 0)
+            wp11_Stateful_FindCopies(token);
+    #endif
         if (ret == 0 && pubCopiesLost && wp11_Token_HasPubKeyRecs(token)) {
             WOLFPKCS11_MSG("Token load: public-object key lost, an older "
                            "release rewrote the token record");
@@ -15076,6 +15080,9 @@ int WP11_Session_AddObject(WP11_Session* session, int onToken,
  *                                is only safe inside an object call.
  * @return  WP11_OBJECT_ALREADY_REMOVED if the object was no longer linked, i.e.
  *          a concurrent caller already removed it; the caller must not free it.
+ *          WP11_OBJECT_COPY_LEFT if checkDestroyable is set and the state in a
+ *          copy of the stateful key can't be cleared, or not yet; the object is
+ *          left in place and must not be freed.
  *          WP11_OBJECT_NOT_DESTROYABLE if checkDestroyable is set and the object
  *          has CKA_DESTROYABLE = CK_FALSE; the object is left in place and must
  *          not be freed.
@@ -15167,6 +15174,15 @@ int WP11_Session_RemoveObjectByHandle(WP11_Session* session,
         WP11_Lock_UnlockRW(&token->lock);
         return WP11_OBJECT_NOT_DESTROYABLE;
     }
+
+#ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+    /* No other object may take over the state of a destroyed key. */
+    if (checkDestroyable && onToken && wp11_Stateful_IsKey(object) &&
+            wp11_Stateful_ClearCopies(object) != 0) {
+        WP11_Lock_UnlockRW(&token->lock);
+        return WP11_OBJECT_COPY_LEFT;
+    }
+#endif
 
     if (onToken) {
         WP11_Object* head = token->object;
@@ -15283,7 +15299,8 @@ WP11_API int WP11_Test_RemoveObjectStale(CK_SESSION_HANDLE hSession,
         ret = WP11_Session_RemoveObjectByHandle(session, object, staleHandle,
                                                 1);
         if (ret != WP11_OBJECT_ALREADY_REMOVED &&
-                ret != WP11_OBJECT_NOT_DESTROYABLE) {
+                ret != WP11_OBJECT_NOT_DESTROYABLE &&
+                ret != WP11_OBJECT_COPY_LEFT) {
             /* Removed: this caller now owns the object, as C_DestroyObject
              * would. */
             if (ret != WP11_OBJECT_STILL_STORED)
