@@ -331,8 +331,11 @@ A custom store writes the records of a token one at a time, not as a unit:
   stays and its records are put back. If they can't be put back, the object is
   gone until the token is loaded again, but can be back after that. A later
   store tries again to finish the destroy. If it can't, the token may not load.
-- A key pair generation that fails can leave the public key on the token, when
-  the store fails to remove it again.
+  An HSS or XMSS private key whose record can't be read stays without its
+  state, so it can't sign.
+- A call that creates token objects and then fails, such as a key pair
+  generation, key derivation or unwrap, can leave some of them on the token,
+  where they can be used, when the store fails to remove them again.
 - Losing power during `C_DestroyObject` can leave a token that does not load.
 - Records that a reset in the middle of a create or destroy leaves past the
   last object are removed by the next create or destroy. A record left at the

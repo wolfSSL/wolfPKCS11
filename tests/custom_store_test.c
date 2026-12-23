@@ -46,6 +46,7 @@
 #endif
 #include <wolfssl/wolfcrypt/settings.h>
 #include <wolfssl/wolfcrypt/types.h>
+#include <wolfssl/wolfcrypt/memory.h>
 
 #ifndef WOLFPKCS11_USER_SETTINGS
     #include <wolfpkcs11/options.h>
@@ -61,6 +62,12 @@
 #if !defined(WOLFPKCS11_NO_STORE) && !defined(WOLFPKCS11_TPM_STORE) && \
     !defined(NO_AES)
 #define RUN_TEST
+#endif
+
+/* The library allocates through hooks that the test can replace. */
+#if defined(USE_WOLFSSL_MEMORY) && !defined(NO_WOLFSSL_MEMORY) && \
+    !defined(WOLFSSL_STATIC_MEMORY) && !defined(WOLFSSL_DEBUG_MEMORY)
+#define TEST_ALLOC_HOOKS
 #endif
 
 /* Store status codes, as in wolfpkcs11/internal.h. */
@@ -131,6 +138,7 @@ static int failGrowCnt;         /* Records that have to grow still to be lost,
                                  * as when TPM NV has no room for them */
 static int failLateCnt;         /* Commits still to fail once committed */
 static int failHssWriteId = -1; /* HSS key record id whose commit fails */
+static int failHssUndoId = -1;  /* As before, once the token record failed */
 static int opCnt;               /* Changes tried: opens for writing, commits
                                  * and removes */
 static int failOpAt = -1;       /* Change to fail, counted by opCnt */
@@ -292,6 +300,7 @@ int wolfPKCS11_Store_Open(int type, CK_ULONG id1, CK_ULONG id2, int read,
     if (!read && type == WOLFPKCS11_STORE_TOKEN && failTokenCnt > 0) {
         failTokenCnt--;
         injectCnt++;
+        failHssWriteId = failHssUndoId;
         /* As a store that empties a record before it is written again. */
         if (rec != NULL && !keepToken)
             rec->len = 0;
@@ -1649,6 +1658,7 @@ static int unknown_token_test(void)
     return 0;
 }
 
+#ifndef WOLFPKCS11_NO_TIME
 /* A destroy that can't get the stored token up to date first, after a failed
  * login count did not reach storage, leaves the object where it was. */
 static int not_ready_destroy_test(void)
@@ -1685,6 +1695,8 @@ static int not_ready_destroy_test(void)
     full_store_end();
     return 0;
 }
+
+#endif
 
 /* The records a destroy could not remove do not keep their room from a create
  * of another type of object. When they still can't be removed, a create that
@@ -2528,39 +2540,228 @@ static int hss_undo_remove_fail_test(void)
     return 0;
 }
 
-/* A destroy of an HSS key whose record can't be read, so that the state in it
- * could not be put back, stores nothing and leaves the key as it was. */
-static int hss_unread_destroy_test(void)
+/* A destroy of an HSS key whose record can't be read goes on. If it then fails,
+ * the key is back without a state, as memory may be behind the record. The
+ * object that is moved is another HSS key or a data object. */
+static int hss_unread_destroy_test(int hss, int fail)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE old, priv = 0;
+    int i;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = hss_gen(session, 1, CK_FALSE, &old);
+    CHECK_RV(rv, "HSS keygen");
+    rv = hss_sign(session, old);
+    CHECK_RV(rv, "HSS sign");
+    if (hss) {
+        rv = hss_gen(session, 2, CK_FALSE, &priv);
+        CHECK_RV(rv, "HSS keygen of the moved key");
+        rv = hss_sign(session, priv);
+        CHECK_RV(rv, "HSS sign");
+    }
+    else {
+        rv = create_obj(session, "hssUnread");
+        CHECK_RV(rv, "Create the object that is moved");
+    }
+
+    failReadOpenHssId = 0;
+    failTokenCnt = fail;
+    rv = funcList->C_DestroyObject(session, old);
+    failReadOpenHssId = -1;
+    CHECK(rv == (fail ? CKR_FUNCTION_FAILED : CKR_OK) && failTokenCnt == 0,
+          "Only a failed token record fails the destroy");
+    for (i = 0; i < 2; i++) {
+        CHECK(find_class(session, CKO_PRIVATE_KEY, 1, &old, 1) == fail,
+              "Key still there only when the destroy failed");
+        if (fail) {
+            rv = hss_sign(session, old);
+            CHECK(rv == CKR_DEVICE_ERROR, "Its state is gone");
+        }
+        if (i == 0 && reset_token(&session) != 0)
+            return -1;
+    }
+    if (fail) {
+        rv = funcList->C_DestroyObject(session, old);
+        CHECK_RV(rv, "Destroy again");
+    }
+    hssLeaf = 0;
+    if (hss && hss_reset_and_sign(&session, 2, &priv) != 0)
+        return -1;
+    if (!hss)
+        CHECK(find_obj(session, "hssUnread") == 1, "Other object still there");
+    full_store_end();
+    return 0;
+}
+
+/* A destroy that is undone after the HSS key it moves lost its record does not
+ * write the state in memory instead, which is behind the lost one. */
+static int hss_undo_lost_test(void)
 {
     CK_RV rv;
     CK_SESSION_HANDLE session;
     CK_OBJECT_HANDLE priv;
-    int ops;
+    int i;
 
     if (hss_room_setup(&session) != 0)
         return -1;
+    rv = create_obj(session, "hssUndoLost");
+    CHECK_RV(rv, "Create the object at id 0");
     rv = hss_gen(session, 1, CK_FALSE, &priv);
     CHECK_RV(rv, "HSS keygen");
-    rv = create_obj(session, "hssUnread");
-    CHECK_RV(rv, "Create the object that is moved");
+    failLateCnt = 1;
     rv = hss_sign(session, priv);
-    CHECK_RV(rv, "HSS sign");
+    CHECK(rv != CKR_OK && failLateCnt == 0, "Failed commit fails the sign");
+    CHECK(store_drop(WOLFPKCS11_STORE_HSSKEY_PRIV, 1), "Drop the key record");
 
-    ops = opCnt;
-    failReadOpenHssId = 0;
-    rv = funcList->C_DestroyObject(session, priv);
-    failReadOpenHssId = -1;
-    CHECK(rv == CKR_FUNCTION_FAILED, "Failed open fails the destroy");
-    CHECK(opCnt == ops, "Nothing stored");
-    rv = hss_sign(session, priv);
-    CHECK_RV(rv, "HSS sign after the failed destroy");
-    CHECK(hssLeaf == 1, "Next leaf used");
-    if (hss_reset_and_sign(&session, 1, &priv) != 0)
-        return -1;
-    CHECK(find_obj(session, "hssUnread") == 1, "Other object still there");
+    failTokenCnt = 1;
+    rv = destroy_obj(session, "hssUndoLost");
+    CHECK(rv == CKR_FUNCTION_FAILED && failTokenCnt == 0,
+          "Failed token record fails the destroy");
+    CHECK(find_obj(session, "hssUndoLost") == 1, "Object still there");
+    for (i = 0; i < 2; i++) {
+        CHECK(find_class(session, CKO_PRIVATE_KEY, 1, &priv, 1) == 1,
+              "Moved key");
+        rv = hss_sign(session, priv);
+        CHECK(rv == CKR_DEVICE_ERROR, "Key with a lost record does not sign");
+        if (i == 0 && reset_token(&session) != 0)
+            return -1;
+    }
     full_store_end();
     return 0;
 }
+
+/* When a destroyed HSS key can't be put back over the one that replaced it,
+ * that one's state is not written at its old id as well: a reset would leave
+ * two keys that use the same leaves. */
+static int hss_undo_write_fail_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE old, priv, found[2];
+    StoreRecord* rec[2];
+    int i, cnt, signs = 0;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = hss_gen(session, 1, CK_FALSE, &old);
+    CHECK_RV(rv, "HSS keygen of the destroyed key");
+    rv = hss_gen(session, 2, CK_FALSE, &priv);
+    CHECK_RV(rv, "HSS keygen of the moved key");
+    rv = hss_sign(session, priv);
+    CHECK_RV(rv, "HSS sign");
+
+    failTokenCnt = 1;
+    failHssUndoId = 0;
+    injectCnt = 0;
+    rv = funcList->C_DestroyObject(session, old);
+    failHssWriteId = failHssUndoId = -1;
+    CHECK(rv == CKR_FUNCTION_FAILED && injectCnt > 1,
+          "Failed key record stops the undo");
+    for (i = 0; i < 2; i++)
+        rec[i] = store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, i);
+    CHECK(rec[0] != NULL && (rec[1] == NULL || rec[1]->len != rec[0]->len ||
+              XMEMCMP(rec[0]->data, rec[1]->data, rec[0]->len) != 0),
+          "State only at the new id");
+    if (reset_token(&session) != 0)
+        return -1;
+    cnt = find_class(session, CKO_PRIVATE_KEY, -1, found, 2);
+    for (i = 0; i < cnt; i++)
+        signs += hss_sign(session, found[i]) == CKR_OK;
+    CHECK(signs <= 1, "At most one key signs with the state");
+    full_store_end();
+    return 0;
+}
+
+#ifdef TEST_ALLOC_HOOKS
+static int allocCnt;            /* Allocations tried */
+static int failAllocAt = -1;    /* Allocation to fail, counted by allocCnt */
+static int failAllocAll;        /* All after that fail too */
+
+static int alloc_fails(void)
+{
+    int at = allocCnt++;
+
+    if (failAllocAt < 0 || at < failAllocAt ||
+            (at > failAllocAt && !failAllocAll)) {
+        return 0;
+    }
+    injectCnt++;
+    return 1;
+}
+
+static void* fail_malloc(size_t sz)
+{
+    return alloc_fails() ? NULL : malloc(sz);
+}
+
+static void* fail_realloc(void* ptr, size_t sz)
+{
+    return alloc_fails() ? NULL : realloc(ptr, sz);
+}
+
+/* A destroy of an HSS key that fails as memory runs out, at any point and with
+ * all for good, leaves the key there with its state. */
+static int hss_no_memory_destroy_test(int all)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE old, priv;
+    wolfSSL_Malloc_cb mallocCb;
+    wolfSSL_Free_cb freeCb;
+    wolfSSL_Realloc_cb reallocCb;
+    int i, failed = 0;
+
+    if (hss_room_setup(&session) != 0)
+        return -1;
+    rv = hss_gen(session, 1, CK_FALSE, &old);
+    if (rv == CKR_OK)
+        rv = hss_sign(session, old);
+    CHECK_RV(rv, "Create the key to destroy");
+    rv = hss_gen(session, 2, CK_FALSE, &priv);
+    if (rv == CKR_OK)
+        rv = hss_sign(session, priv);
+    CHECK_RV(rv, "Create the key that is moved");
+    (void)funcList->C_Finalize(NULL);
+    CHECK(records_copy(saved, records) == 0, "Save the store");
+    CHECK(wolfSSL_GetAllocators(&mallocCb, &freeCb, &reallocCb) == 0,
+          "Get the allocators");
+
+    for (i = 0, injectCnt = 1; injectCnt != 0; i++) {
+        CHECK(records_copy(records, saved) == 0, "Restore the store");
+        rv = pkcs11_init();
+        CHECK_RV(rv, "Initialize");
+        rv = open_user_session(&session);
+        CHECK_RV(rv, "Open user session");
+        CHECK(find_class(session, CKO_PRIVATE_KEY, 1, &old, 1) == 1,
+              "Key to destroy");
+        injectCnt = 0;
+        failAllocAll = all;
+        failAllocAt = allocCnt + i;
+        CHECK(wolfSSL_SetAllocators(fail_malloc, free, fail_realloc) == 0,
+              "Set the allocators");
+        rv = funcList->C_DestroyObject(session, old);
+        (void)wolfSSL_SetAllocators(mallocCb, freeCb, reallocCb);
+        failAllocAt = -1;
+        CHECK(find_class(session, CKO_PRIVATE_KEY, 1, &old, 1) ==
+              (rv != CKR_OK), "Key still there when the destroy failed");
+        if (rv != CKR_OK) {
+            failed++;
+            rv = hss_sign(session, old);
+            CHECK_RV(rv, "It signs");
+            CHECK(hssLeaf == 1, "Its next leaf used");
+        }
+        hssLeaf = 0;
+        if (hss_reset_and_sign(&session, 2, &priv) != 0)
+            return -1;
+        (void)funcList->C_Finalize(NULL);
+    }
+    CHECK(failed > 0, "Destroys failed");
+    return 0;
+}
+#endif
 #endif
 
 #if defined(WOLFPKCS11_XMSS_PRIVATE) && \
@@ -2720,8 +2921,11 @@ int main(int argc, char* argv[])
         ret = unknown_token_test();
     if (ret == 0)
         ret = second_destroy_test();
+#ifndef WOLFPKCS11_NO_TIME
+    /* Failed logins are not counted without the time. */
     if (ret == 0)
         ret = not_ready_destroy_test();
+#endif
     if (ret == 0)
         ret = purge_room_test(0);
     if (ret == 0)
@@ -2761,8 +2965,18 @@ int main(int argc, char* argv[])
         ret = hss_put_back_test(i & 1, i >> 1);
     if (ret == 0)
         ret = hss_undo_remove_fail_test();
+    for (i = 0; ret == 0 && i < 4; i++)
+        ret = hss_unread_destroy_test(i & 1, i >> 1);
     if (ret == 0)
-        ret = hss_unread_destroy_test();
+        ret = hss_undo_lost_test();
+    if (ret == 0)
+        ret = hss_undo_write_fail_test();
+#ifdef TEST_ALLOC_HOOKS
+    if (ret == 0)
+        ret = hss_no_memory_destroy_test(0);
+    if (ret == 0)
+        ret = hss_no_memory_destroy_test(1);
+#endif
     for (i = 0; ret == 0 && i < 24; i++)
         ret = hss_destroy_fail_test(i % 3, (i / 3) & 1, (i / 6) & 1, i / 12);
 #endif

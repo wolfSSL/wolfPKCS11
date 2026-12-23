@@ -693,10 +693,10 @@ int wp11_Stateful_Reserve(WP11_Object* o, int tokenId, int objId, int* keyLast)
 }
 
 /* Take the state of o, which a destroy removes, from its record, so that the
- * record can be replaced and storing o writes it again. A missing or damaged
- * record is not an error: it has no state to keep, and as memory may be behind
- * it, storing o then leaves no state either. Fails, with o unchanged, only when
- * the store can't read the record or memory runs out. */
+ * record can be replaced and storing o writes it again. A record that is
+ * missing, damaged or can't be read has no state to keep, and as memory may be
+ * behind it, storing o then leaves no state either. Fails, with o unchanged,
+ * only when memory runs out. */
 int wp11_Stateful_Detach(WP11_Object* o, int tokenId)
 {
     int ret;
@@ -704,7 +704,7 @@ int wp11_Stateful_Detach(WP11_Object* o, int tokenId)
 
     ret = wp11_Stateful_AdoptHome(o, wp11_Stateful_StoreType(o), tokenId,
         &adopted);
-    if (wp11_Stateful_Damaged(ret)) {
+    if (ret != 0 && ret != MEMORY_E) {
         XFREE(o->keyData, NULL, DYNAMIC_TYPE_TMP_BUFFER);
         o->keyData = NULL;
         o->keyDataLen = 0;
