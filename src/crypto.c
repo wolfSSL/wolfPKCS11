@@ -3259,6 +3259,12 @@ static CK_RV wp11_C_DestroyObject(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_DestroyObject", rv);
         return rv;
     }
+    if (ret == WP11_OBJECT_COPY_LEFT) {
+        /* A store failure; object left in place. */
+        rv = CKR_FUNCTION_FAILED;
+        WOLFPKCS11_LEAVE("C_DestroyObject", rv);
+        return rv;
+    }
     /* Freed once no call that looked the object up can still be using it. */
     WP11_Slot_DiscardObject(WP11_Session_GetSlot(session), obj);
     /* Loading the token again puts back an object a refused pass removed. */

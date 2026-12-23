@@ -9269,7 +9269,7 @@ static int wp11_Token_Load(WP11_Slot* slot, int tokenId, WP11_Token* token,
 
     #ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
         if (ret == 0)
-            wp11_Stateful_DropCopies(token, tokenId);
+            wp11_Stateful_FindCopies(token);
     #endif
         if (ret == 0 && pubCopiesLost && wp11_Token_HasPubKeyRecs(token)) {
             WOLFPKCS11_MSG("Token load: public-object key lost, an older "
@@ -9793,7 +9793,7 @@ static int wp11_Token_StoreSome(WP11_Token* token, int tokenId, int what,
     WP11_Slot* held = NULL;
 #endif
 
-    if (token->storeDirty || token->storeClear)
+    if (token->storeDirty)
         what = WP11_STORE_PASS_ALL;
 
 #ifdef WP11_STORE_BATCH
@@ -9850,10 +9850,8 @@ static int wp11_Token_StoreSome(WP11_Token* token, int tokenId, int what,
 #endif
 
     if (ret == 0) {
-        if (what == WP11_STORE_PASS_ALL) {
+        if (what == WP11_STORE_PASS_ALL)
             token->storeDirty = 0;
-            token->storeClear = 0;
-        }
         if (what != WP11_STORE_PASS_OBJECT) {
             if (wp11_Token_StoredFlags(token) & (WP11_TOKEN_FLAG_PUB_USER |
                     WP11_TOKEN_FLAG_PUB_SO)) {
@@ -9915,33 +9913,17 @@ int wp11_Token_ObjectId(WP11_Token* token, WP11_Object* object)
 
 /**
  * Store the whole token when an earlier store pass failed, so stored ids
- * match the object list again, or when records are still to be cleared.
+ * match the object list again.
  *
  * @param [in]  slot  Slot. Caller holds the token lock for writing.
- * @return  0 on success, when nothing was pending, or when only records were
- *          to be cleared and another process has stored the token since.
+ * @return  0 on success or when nothing was pending.
  * @return  Other value when the store pass failed.
  */
 int wp11_Token_StoreIfDirty(WP11_Slot* slot)
 {
-    int ret;
-    WP11_Token* token = &slot->token;
-    byte oldDirty = token->storeDirty;
-
-    if (!oldDirty && !token->storeClear)
+    if (!slot->token.storeDirty)
         return 0;
-    ret = wp11_Token_Store(token, (int)slot->id);
-#ifdef WP11_STORE_BATCH
-    if (ret != 0) {
-        /* A failed batch left storage as it was. */
-        token->storeDirty = oldDirty;
-        /* Loading the token again, as the next change does, looks for the
-         * records again. */
-        if (!oldDirty && token->storeStale)
-            ret = 0;
-    }
-#endif
-    return ret;
+    return wp11_Token_Store(&slot->token, (int)slot->id);
 }
 
 /**
@@ -10371,7 +10353,6 @@ int WP11_Library_Final(void)
 
             /* A pass with nothing pending keeps other processes current. */
             slotList[i].token.storeKeepGen = !slotList[i].token.storeDirty &&
-                !slotList[i].token.storeClear &&
                 !slotList[i].token.storeLoginDirty;
             storeRet = wp11_Slot_Store(&slotList[i], i + 1);
             slotList[i].token.storeKeepGen = 0;
@@ -14820,6 +14801,15 @@ int WP11_Session_RemoveObjectByHandle(WP11_Session* session,
         return WP11_OBJECT_NOT_DESTROYABLE;
     }
 
+#ifdef WOLFPKCS11_STATEFUL_SIG_PRIVATE
+    /* No other object may take over the state of a destroyed key. */
+    if (checkDestroyable && onToken && wp11_Stateful_IsKey(object) &&
+            wp11_Stateful_ClearCopies(object) != 0) {
+        WP11_Lock_UnlockRW(&token->lock);
+        return WP11_OBJECT_COPY_LEFT;
+    }
+#endif
+
     if (onToken) {
         WP11_Object* head = token->object;
         WP11_Object* moved = NULL;
@@ -14922,7 +14912,8 @@ WP11_API int WP11_Test_RemoveObjectStale(CK_SESSION_HANDLE hSession,
         ret = WP11_Session_RemoveObjectByHandle(session, object, staleHandle,
                                                 1);
         if (ret != WP11_OBJECT_ALREADY_REMOVED &&
-                ret != WP11_OBJECT_NOT_DESTROYABLE) {
+                ret != WP11_OBJECT_NOT_DESTROYABLE &&
+                ret != WP11_OBJECT_COPY_LEFT) {
             /* Removed: this caller now owns the object, as C_DestroyObject
              * would. */
             WP11_Slot_DiscardObject(session->slot, object);
@@ -15611,7 +15602,6 @@ static void wp11_Token_CopyLoaded(WP11_Token* dst, const WP11_Token* src)
     XMEMCPY(dst->pubBySo, src->pubBySo, sizeof(dst->pubBySo));
     dst->pubKeyStored = src->pubKeyStored;
     dst->userPinSetEmpty = src->userPinSetEmpty;
-    dst->storeClear = src->storeClear;
 }
 
 /**
@@ -15862,7 +15852,6 @@ static int wp11_Slot_Reload(WP11_Slot* slot, int force)
         token->objCnt = 0;
         token->tokenFlags = 0;
         token->storeGenKnown = 0;
-        token->storeClear = 0;
         token->state = WP11_TOKEN_STATE_UNKNOWN;
         ret = wp11_Token_Load(slot, (int)slot->id, token, prev);
         if (ret != 0) {

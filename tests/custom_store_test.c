@@ -108,6 +108,7 @@ static int failReadAt = -1;     /* Read to fail, counted by readCnt */
 static int failRemoveAt = -1;   /* Remove to fail, counted by removeCnt */
 static int failRemoveHssId = -1;   /* HSS key record id whose remove fails */
 static int failReadOpenHssId = -1; /* HSS key record id whose open fails */
+static int failKeepHssId = -1;  /* HSS key record id that can't be changed */
 static int hssRemoveCnt;        /* Removes of HSS key records tried */
 static int rejectReserved;       /* Remove fails for reserved types */
 static int failCommitCode = STORE_FAIL_E;   /* Code of a failed commit */
@@ -165,7 +166,9 @@ static int store_close(void* store, int commit)
         if (!commit) {
             discardCnt++;
         }
-        else if (commitCnt++ == failCommitAt) {
+        else if (commitCnt++ == failCommitAt ||
+                (handle->type == WOLFPKCS11_STORE_HSSKEY_PRIV &&
+                 (int)handle->id2 == failKeepHssId)) {
             /* As a failed flash commit: the record keeps its old data. */
             injectCnt++;
             ret = failCommitCode;
@@ -222,7 +225,7 @@ int wolfPKCS11_Store_Remove(int type, CK_ULONG id1, CK_ULONG id2)
         hssRemoveCnt++;
     if (removeCnt++ == failRemoveAt ||
             (type == WOLFPKCS11_STORE_HSSKEY_PRIV &&
-             (int)id2 == failRemoveHssId)) {
+             ((int)id2 == failRemoveHssId || (int)id2 == failKeepHssId))) {
         injectCnt++;
         return STORE_FAIL_E;
     }
@@ -779,10 +782,11 @@ static int so_pin_store_fail_test(void)
 
 #endif /* RUN_TEST */
 
+/* Most a key record that holds no state has. */
+#define DEAD_LEN        16
+
 #if defined(WOLFPKCS11_LMS_PRIVATE) && \
     defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)
-static int hssLeaf = -1;        /* Leaf of the last HSS signature */
-
 /* Sign once with the HSS private key priv. */
 static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
 {
@@ -796,9 +800,6 @@ static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
     if (rv == CKR_OK) {
         rv = funcList->C_Sign(session, msg, sizeof(msg) - 1, sig, &sigLen);
     }
-    /* A key of one level: [u32 0][u32 leaf]... */
-    if (rv == CKR_OK)
-        hssLeaf = (sig[6] << 8) | sig[7];
     return rv;
 }
 
@@ -961,10 +962,12 @@ static int hss_lost_record_test(void)
     return 0;
 }
 
-/* A record-less HSS key moved into a destroyed HSS key's id fails the pass
- * while that key's record cannot be removed, so it never signs from it. */
-static int hss_clear_remove_test(void)
+/* A record-less HSS key moved into a destroyed HSS key's id never signs from
+ * that key's record: it is overwritten when it can't be removed, and the pass
+ * fails while neither works. */
+static int hss_clear_remove_test(int keep)
 {
+    StoreRecord* rec;
     CK_RV rv;
     CK_SESSION_HANDLE session;
     CK_OBJECT_HANDLE pubD, privD, pubK, privK;
@@ -1001,14 +1004,19 @@ static int hss_clear_remove_test(void)
     CHECK_RV(rv, "HSS sign");
     CHECK(store_drop(WOLFPKCS11_STORE_HSSKEY_PRIV, 3), "Drop the key record");
 
-    failRemoveHssId = 1;
+    if (keep)
+        failKeepHssId = 1;
+    else
+        failRemoveHssId = 1;
     rv = funcList->C_DestroyObject(session, privD);
-    failRemoveHssId = -1;
-    CHECK(rv == CKR_FUNCTION_FAILED, "Failed remove fails the destroy");
+    failRemoveHssId = failKeepHssId = -1;
+    CHECK(rv == (keep ? CKR_FUNCTION_FAILED : CKR_OK),
+          "Destroy fails only when the record can't be changed");
     rv = create_obj(session, "hssClearNew");
     CHECK_RV(rv, "Create redoes the pass");
-    CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) == NULL,
-          "Destroyed key's record removed");
+    rec = store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1);
+    CHECK(keep ? rec == NULL : (rec != NULL && rec->len <= DEAD_LEN),
+          "Destroyed key's state gone");
     rv = hss_sign(session, privK);
     CHECK(rv == CKR_DEVICE_ERROR, "Moved key does not sign");
 
@@ -1023,133 +1031,6 @@ static int hss_clear_remove_test(void)
     CHECK_RV(rv, "Find the moved key");
     rv = hss_sign(session, privK);
     CHECK(rv == CKR_DEVICE_ERROR, "Moved key does not sign after a reload");
-    (void)funcList->C_Logout(session);
-    (void)funcList->C_CloseSession(session);
-    (void)funcList->C_Finalize(NULL);
-    return 0;
-}
-
-/* Copy the record of a type from one store id to another. */
-static int store_copy(int type, CK_ULONG from, CK_ULONG to)
-{
-    StoreRecord* rec = store_find(type, slot, from);
-    StoreHandle handle;
-
-    if (rec == NULL)
-        return 0;
-    XMEMSET(&handle, 0, sizeof(handle));
-    handle.type = type;
-    handle.id1 = slot;
-    handle.id2 = to;
-    handle.len = rec->len;
-    handle.data = (unsigned char*)malloc(rec->len + 1);
-    if (handle.data == NULL)
-        return 0;
-    XMEMCPY(handle.data, rec->data, rec->len);
-    return store_commit(&handle) == 0;
-}
-
-/* A reset in the middle of a destroy that moves an HSS key over another one
- * can leave the key's records at both ids. Only one of the two objects may
- * sign, also once the other one is destroyed. With failClear the record of
- * the one that may not can't be removed as the token loads. */
-static int hss_interrupted_move_test(int failClear)
-{
-    CK_RV rv;
-    CK_SESSION_HANDLE session;
-    CK_OBJECT_HANDLE pub, privD, priv;
-    CK_OBJECT_HANDLE found[3];
-    CK_ULONG cnt = 0;
-    CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
-    CK_ATTRIBUTE classTmpl = { CKA_CLASS, &privClass, sizeof(privClass) };
-    CK_ULONG levels = 1;
-    CK_ULONG lmsType = CKL_LMS_SHA256_M32_H5;
-    CK_ULONG lmotsType = CKL_LMOTS_SHA256_N32_W4;
-    CK_MECHANISM mech = { CKM_HSS_KEY_PAIR_GEN, NULL, 0 };
-    CK_ATTRIBUTE pubTmpl[] = {
-        { CKA_TOKEN,          &ckTrue,    sizeof(ckTrue)    },
-    };
-    CK_ATTRIBUTE privTmpl[] = {
-        { CKA_TOKEN, &ckTrue, sizeof(ckTrue) },
-        { CKA_HSS_LEVELS,      &levels, sizeof(levels) },
-        { CKA_HSS_LMS_TYPES,   &lmsType, sizeof(lmsType) },
-        { CKA_HSS_LMOTS_TYPES, &lmotsType, sizeof(lmotsType) },
-    };
-
-    store_free();
-    rv = pkcs11_init();
-    CHECK_RV(rv, "Initialize");
-    rv = provision();
-    CHECK_RV(rv, "Provision token");
-    rv = open_user_session(&session);
-    CHECK_RV(rv, "Open user session");
-    rv = funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
-        sizeof(pubTmpl) / sizeof(pubTmpl[0]), privTmpl,
-        sizeof(privTmpl) / sizeof(privTmpl[0]), &pub, &privD);
-    CHECK_RV(rv, "HSS keygen of the destroyed key");
-    rv = funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
-        sizeof(pubTmpl) / sizeof(pubTmpl[0]), privTmpl,
-        sizeof(privTmpl) / sizeof(privTmpl[0]), &pub, &priv);
-    CHECK_RV(rv, "HSS keygen of the moved key");
-    rv = hss_sign(session, priv);
-    CHECK_RV(rv, "HSS sign");
-    CHECK(hssLeaf == 0, "First leaf used");
-    (void)funcList->C_Logout(session);
-    (void)funcList->C_CloseSession(session);
-    (void)funcList->C_Finalize(NULL);
-
-    /* The records as the destroy leaves them before it overwrites the key
-     * record at the moved key's old id. */
-    CHECK(store_copy(WOLFPKCS11_STORE_OBJECT, 3, 1), "Copy the object record");
-    CHECK(store_copy(WOLFPKCS11_STORE_HSSKEY_PRIV, 3, 1),
-          "Copy the key record");
-
-    if (failClear)
-        failRemoveHssId = 1;
-    rv = pkcs11_init();
-    CHECK_RV(rv, "Initialize after a reset");
-    CHECK((store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) != NULL) ==
-          failClear, "Other record removed by the load");
-    rv = open_user_session(&session);
-    CHECK_RV(rv, "Open user session after a reset");
-    rv = funcList->C_FindObjectsInit(session, &classTmpl, 1);
-    CHECK_RV(rv, "Find init");
-    rv = funcList->C_FindObjects(session, found, 3, &cnt);
-    CHECK_RV(rv, "Find the private keys");
-    (void)funcList->C_FindObjectsFinal(session);
-    CHECK(cnt == 2, "Two private keys");
-    priv = found[0];
-    if (failClear) {
-        rv = hss_sign(session, priv);
-        CHECK(rv != CKR_OK, "No sign while the other record is there");
-        failRemoveHssId = -1;
-    }
-    rv = hss_sign(session, priv);
-    CHECK_RV(rv, "HSS sign after a reset");
-    CHECK(hssLeaf == 1, "Next leaf used");
-    CHECK(store_find(WOLFPKCS11_STORE_HSSKEY_PRIV, slot, 1) == NULL,
-          "Other record removed");
-
-    rv = funcList->C_DestroyObject(session, priv);
-    CHECK_RV(rv, "Destroy the key that signs");
-    rv = hss_find(session, &priv);
-    CHECK_RV(rv, "Find the other one");
-    rv = hss_sign(session, priv);
-    CHECK(rv == CKR_DEVICE_ERROR, "The other one does not sign");
-    (void)funcList->C_Logout(session);
-    (void)funcList->C_CloseSession(session);
-    (void)funcList->C_Finalize(NULL);
-
-    rv = pkcs11_init();
-    CHECK_RV(rv, "Initialize again");
-    rv = open_user_session(&session);
-    CHECK_RV(rv, "Open user session");
-    rv = hss_find(session, &priv);
-    CHECK_RV(rv, "Find the other one after a reload");
-    rv = hss_sign(session, priv);
-    CHECK(rv == CKR_DEVICE_ERROR, "It does not sign after a reload");
-    rv = funcList->C_DestroyObject(session, priv);
-    CHECK_RV(rv, "Destroy it");
     (void)funcList->C_Logout(session);
     (void)funcList->C_CloseSession(session);
     (void)funcList->C_Finalize(NULL);
@@ -1380,13 +1261,522 @@ static int xmss_store_test(void)
 }
 #endif
 
+#if (defined(WOLFPKCS11_LMS_PRIVATE) || defined(WOLFPKCS11_XMSS_PRIVATE)) && \
+    defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)
+/* ---- One key's state in the records of two objects ---- */
+
+/* Store ids in the token of two_setup(). */
+#define ID_DATA         0
+#define ID_OTHER        1       /* Where the key moves to */
+#define ID_KEY          2       /* Where the key was */
+
+typedef struct SavedRecord {
+    unsigned char data[8192];
+    int len;
+} SavedRecord;
+
+static int twoXmss;             /* The keys are XMSS keys, not HSS keys */
+static int twoKeyType;          /* Store type of their records */
+static SavedRecord twoObj;      /* Object record of the key */
+static SavedRecord twoObjPolicy;    /* As before, with another policy */
+static SavedRecord twoKey;      /* Key record after one signature */
+static SavedRecord twoKeyAhead;     /* As before, after two */
+static SavedRecord twoOtherKey;     /* Key record of the other key */
+static CK_OBJECT_HANDLE twoHandle;  /* Handle of the key */
+
+static int record_save(int type, CK_ULONG id, SavedRecord* copy)
+{
+    StoreRecord* rec = store_find(type, slot, id);
+
+    if (rec == NULL || rec->len > (int)sizeof(copy->data))
+        return 0;
+    XMEMCPY(copy->data, rec->data, rec->len);
+    copy->len = rec->len;
+    return 1;
+}
+
+static int record_put(int type, CK_ULONG id, const SavedRecord* copy)
+{
+    StoreHandle handle;
+
+    XMEMSET(&handle, 0, sizeof(handle));
+    handle.type = type;
+    handle.id1 = slot;
+    handle.id2 = id;
+    handle.len = copy->len;
+    handle.data = (unsigned char*)malloc(copy->len + 1);
+    if (handle.data == NULL)
+        return 0;
+    XMEMCPY(handle.data, copy->data, copy->len);
+    if (store_commit(&handle) != 0) {
+        free(handle.data);
+        return 0;
+    }
+    return 1;
+}
+
+static int record_dead(int type, CK_ULONG id)
+{
+    StoreRecord* rec = store_find(type, slot, id);
+
+    return rec == NULL || rec->len <= DEAD_LEN;
+}
+
+static CK_RV two_gen(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE* priv)
+{
+    CK_OBJECT_HANDLE pub;
+    CK_ULONG levels = 1;
+    CK_ULONG lmsType = CKL_LMS_SHA256_M32_H5;
+    CK_ULONG lmotsType = CKL_LMOTS_SHA256_N32_W4;
+    CK_ULONG paramSet = 0x00000001UL; /* XMSS-SHA2_10_256 */
+    CK_MECHANISM mech = { CKM_HSS_KEY_PAIR_GEN, NULL, 0 };
+    CK_ATTRIBUTE pubTmpl[] = {
+        { CKA_TOKEN,         &ckFalse,  sizeof(ckFalse)  },
+        { CKA_PARAMETER_SET, &paramSet, sizeof(paramSet) },
+    };
+    CK_ATTRIBUTE privTmpl[] = {
+        { CKA_TOKEN, &ckTrue, sizeof(ckTrue) },
+        { CKA_HSS_LEVELS,      &levels, sizeof(levels) },
+        { CKA_HSS_LMS_TYPES,   &lmsType, sizeof(lmsType) },
+        { CKA_HSS_LMOTS_TYPES, &lmotsType, sizeof(lmotsType) },
+    };
+
+    if (twoXmss)
+        mech.mechanism = CKM_XMSS_KEY_PAIR_GEN;
+    return funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
+        twoXmss ? 2 : 1, privTmpl, twoXmss ? 1 : 4, &pub, priv);
+}
+
+/* Sign once. Returns the leaf used, or -1 with CKR_DEVICE_ERROR and -2 with
+ * any other error. */
+static int two_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
+{
+    CK_RV rv;
+    CK_MECHANISM mech = { CKM_HSS, NULL, 0 };
+    static CK_BYTE msg[] = "custom store";
+    static CK_BYTE sig[8192];
+    CK_ULONG sigLen = sizeof(sig);
+
+    if (twoXmss)
+        mech.mechanism = CKM_XMSS;
+    rv = funcList->C_SignInit(session, &mech, priv);
+    if (rv == CKR_OK)
+        rv = funcList->C_Sign(session, msg, sizeof(msg) - 1, sig, &sigLen);
+    if (rv != CKR_OK)
+        return (rv == CKR_DEVICE_ERROR) ? -1 : -2;
+    /* HSS with one level: [u32 0][u32 leaf]..., XMSS: [u32 leaf]... */
+    return twoXmss ? (sig[2] << 8) | sig[3] : (sig[6] << 8) | sig[7];
+}
+
+static void two_close(CK_SESSION_HANDLE session)
+{
+    (void)funcList->C_Logout(session);
+    (void)funcList->C_CloseSession(session);
+    (void)funcList->C_Finalize(NULL);
+}
+
+/* Load the token and find its two stateful private keys, newest first. */
+static int two_open(CK_SESSION_HANDLE* session, CK_OBJECT_HANDLE* priv)
+{
+    CK_RV rv;
+    CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
+    CK_ATTRIBUTE tmpl = { CKA_CLASS, &privClass, sizeof(privClass) };
+    CK_OBJECT_HANDLE found[3];
+    CK_ULONG cnt = 0;
+
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize after a reset");
+    rv = open_user_session(session);
+    CHECK_RV(rv, "Open user session after a reset");
+    rv = funcList->C_FindObjectsInit(*session, &tmpl, 1);
+    CHECK_RV(rv, "Find init");
+    rv = funcList->C_FindObjects(*session, found, 3, &cnt);
+    CHECK_RV(rv, "Find the private keys");
+    (void)funcList->C_FindObjectsFinal(*session);
+    CHECK(cnt == 2, "Two private keys");
+    priv[0] = found[0];
+    priv[1] = found[1];
+    return 0;
+}
+
+/* Make a token of a data object and two keys, and save the records of the
+ * newest key. Leaves the token closed, with the records as a destroy of the
+ * other key does before it overwrites the key record at the old id. */
+static int two_setup(int xmss, int newer)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE other, priv;
+    CK_ATTRIBUTE tmpl = { CKA_DERIVE, &ckTrue, sizeof(ckTrue) };
+
+    twoXmss = xmss;
+    twoKeyType = xmss ? WOLFPKCS11_STORE_XMSSKEY_PRIV :
+                        WOLFPKCS11_STORE_HSSKEY_PRIV;
+    store_free();
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize");
+    rv = provision();
+    CHECK_RV(rv, "Provision token");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session");
+    rv = create_obj(session, "twoData");
+    CHECK_RV(rv, "Create the data object");
+    rv = two_gen(session, &other);
+    CHECK_RV(rv, "Keygen of the destroyed key");
+    rv = two_gen(session, &priv);
+    CHECK_RV(rv, "Keygen of the moved key");
+    twoHandle = priv;
+    CHECK(two_sign(session, priv) == 0, "First leaf used");
+    CHECK(record_save(WOLFPKCS11_STORE_OBJECT, ID_KEY, &twoObj) &&
+          record_save(twoKeyType, ID_KEY, &twoKey) &&
+          record_save(twoKeyType, ID_OTHER, &twoOtherKey), "Save the records");
+    CHECK(two_sign(session, priv) == 1, "Second leaf used");
+    CHECK(record_save(twoKeyType, ID_KEY, &twoKeyAhead), "Save the state");
+    rv = funcList->C_SetAttributeValue(session, priv, &tmpl, 1);
+    CHECK_RV(rv, "Change the policy");
+    CHECK(record_save(WOLFPKCS11_STORE_OBJECT, ID_KEY, &twoObjPolicy),
+          "Save the object record");
+    if (newer) {
+        rv = create_obj(session, "twoNewer");
+        CHECK_RV(rv, "Create an object newer than the key");
+    }
+    two_close(session);
+    CHECK(record_put(WOLFPKCS11_STORE_OBJECT, ID_KEY, &twoObj) &&
+          record_put(twoKeyType, ID_KEY, &twoKey) &&
+          record_put(WOLFPKCS11_STORE_OBJECT, ID_OTHER, &twoObj) &&
+          record_put(twoKeyType, ID_OTHER, &twoKey), "Lay out the records");
+    return 0;
+}
+
+enum {
+    TWO_SAME,           /* Equal states: the newest object signs */
+    TWO_NEWER_OBJECT,   /* As before, with an object newer than the key */
+    TWO_NEWEST_AHEAD,   /* The newest object's is further on: it signs */
+    TWO_OTHER_AHEAD,    /* The other object's is further on: that signs */
+    TWO_POLICY,         /* Equal, the newest has another policy: other signs */
+    TWO_POLICY_AHEAD,   /* The newest is further on but can't sign: none does */
+    TWO_CLEARED,        /* The newest has no state left: the other signs */
+    TWO_KINDS
+};
+
+/* A reset in the middle of a destroy that moves a key over another one can
+ * leave the key's state in two objects. Only one of them may sign, and never
+ * with a leaf the other one used. With destroyFirst the newest object moves
+ * before that. */
+static int two_records_test(int xmss, int kind, int destroyFirst)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv[2], signs, other;
+    static const SavedRecord dead = { { 0 }, 12 };
+    int commits, removes, otherId, leaf = 1;
+    CK_ULONG left = 0;
+    CK_ATTRIBUTE leftTmpl = { CKA_HSS_KEYS_REMAINING, &left, sizeof(left) };
+
+    if (two_setup(xmss, kind == TWO_NEWER_OBJECT) != 0)
+        return -1;
+    if (kind == TWO_NEWEST_AHEAD || kind == TWO_POLICY_AHEAD)
+        CHECK(record_put(twoKeyType, ID_KEY, &twoKeyAhead), "Newest ahead");
+    if (kind == TWO_OTHER_AHEAD)
+        CHECK(record_put(twoKeyType, ID_OTHER, &twoKeyAhead), "Other ahead");
+    if (kind == TWO_POLICY || kind == TWO_POLICY_AHEAD) {
+        CHECK(record_put(WOLFPKCS11_STORE_OBJECT, ID_KEY, &twoObjPolicy),
+              "Newest has another policy");
+    }
+    if (kind == TWO_CLEARED)
+        CHECK(record_put(twoKeyType, ID_KEY, &dead), "Newest cleared");
+
+    commits = commitCnt;
+    removes = removeCnt;
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize after a reset");
+    CHECK(commitCnt == commits && removeCnt == removes,
+          "Loading the token leaves storage alone");
+    (void)funcList->C_Finalize(NULL);
+    if (two_open(&session, priv) != 0)
+        return -1;
+    CHECK(priv[0] != priv[1], "Each object has its own handle");
+    if (kind == TWO_OTHER_AHEAD || kind == TWO_POLICY || kind == TWO_CLEARED) {
+        signs = priv[1];
+        other = priv[0];
+        otherId = ID_KEY;
+    }
+    else {
+        signs = priv[0];
+        other = priv[1];
+        otherId = ID_OTHER;
+    }
+    CHECK(signs == twoHandle, "The key that signs keeps the handle");
+    if (kind == TWO_NEWEST_AHEAD || kind == TWO_OTHER_AHEAD)
+        leaf = 2;
+
+    CHECK(two_sign(session, other) == -1, "The other object does not sign");
+    CHECK(funcList->C_GetAttributeValue(session, other, &leftTmpl, 1) !=
+          CKR_OK, "Nor does it report signatures left");
+    if (destroyFirst) {
+        rv = destroy_obj(session, "twoData");
+        CHECK_RV(rv, "Destroy moves the newest object");
+        if (kind != TWO_NEWER_OBJECT && otherId == ID_KEY)
+            otherId = ID_DATA;
+    }
+    if (kind == TWO_POLICY_AHEAD) {
+        CHECK(two_sign(session, signs) == -1 && two_sign(session, other) == -1,
+              "Neither object signs");
+        two_close(session);
+        if (two_open(&session, priv) != 0)
+            return -1;
+        CHECK(two_sign(session, priv[0]) == -1 &&
+              two_sign(session, priv[1]) == -1, "Nor after a reload");
+        two_close(session);
+        return 0;
+    }
+    CHECK(two_sign(session, signs) == leaf++, "Next leaf used");
+    CHECK(record_dead(twoKeyType, otherId), "Other state cleared");
+    commits = commitCnt;
+    removes = removeCnt;
+    CHECK(two_sign(session, signs) == leaf++, "Leaf after that used");
+    CHECK(commitCnt == commits + 1 && removeCnt == removes,
+          "Only the state is stored");
+    if (!destroyFirst) {
+        rv = destroy_obj(session, "twoData");
+        CHECK_RV(rv, "Destroy moves the newest object");
+        CHECK(two_sign(session, signs) == leaf++, "Moved key signs");
+    }
+
+    rv = funcList->C_DestroyObject(session, signs);
+    CHECK_RV(rv, "Destroy the key that signs");
+    CHECK(two_sign(session, other) == -1, "The other one does not take over");
+    two_close(session);
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize again");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session");
+    CHECK(two_sign(session, other) == -1, "Nor does it after a reload");
+    rv = funcList->C_DestroyObject(session, other);
+    CHECK_RV(rv, "Destroy it");
+    two_close(session);
+    return 0;
+}
+
+#ifdef WOLFPKCS11_LMS_PRIVATE
+static int record_is(int type, CK_ULONG id, const SavedRecord* copy)
+{
+    StoreRecord* rec = store_find(type, slot, id);
+
+    return rec != NULL && rec->len == copy->len &&
+        XMEMCMP(rec->data, copy->data, rec->len) == 0;
+}
+
+/* While the other object's state can't be cleared, the key does not sign and
+ * can't be destroyed, but the token can be changed and other keys sign. */
+static int two_records_keep_test(void)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv[2], newKey;
+
+    if (two_setup(0, 0) != 0 || two_open(&session, priv) != 0)
+        return -1;
+    failRemoveHssId = ID_OTHER;
+    CHECK(two_sign(session, priv[0]) == 1, "Overwritten when not removed");
+    failRemoveHssId = -1;
+    CHECK(record_dead(twoKeyType, ID_OTHER), "Other state cleared");
+    two_close(session);
+
+    if (two_setup(0, 0) != 0 || two_open(&session, priv) != 0)
+        return -1;
+    failKeepHssId = ID_OTHER;
+    CHECK(two_sign(session, priv[0]) == -1, "No sign with the other state");
+    rv = funcList->C_DestroyObject(session, priv[0]);
+    CHECK(rv == CKR_FUNCTION_FAILED, "Nor a destroy");
+    rv = create_obj(session, "twoNew");
+    CHECK_RV(rv, "Create an object");
+    rv = two_gen(session, &newKey);
+    CHECK_RV(rv, "Create another key");
+    CHECK(two_sign(session, newKey) == 0, "Another key signs");
+    CHECK(record_is(twoKeyType, ID_OTHER, &twoKey), "Other state still there");
+    two_close(session);
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize again");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session");
+    CHECK(two_sign(session, priv[0]) == -1 && two_sign(session, priv[1]) == -1,
+          "Nor after a reload");
+    CHECK(record_is(twoKeyType, ID_OTHER, &twoKey), "Other state still there");
+    failKeepHssId = -1;
+    CHECK(two_sign(session, priv[0]) == 1, "Key signs once it is cleared");
+    CHECK(record_dead(twoKeyType, ID_OTHER), "Other state cleared");
+    two_close(session);
+
+    /* A destroy clears the other state first. */
+    if (two_setup(0, 0) != 0 || two_open(&session, priv) != 0)
+        return -1;
+    rv = funcList->C_DestroyObject(session, priv[0]);
+    CHECK_RV(rv, "Destroy the key before it signs");
+    CHECK(record_dead(twoKeyType, ID_OTHER), "Other state cleared");
+    CHECK(two_sign(session, priv[1]) == -1, "The other one does not take over");
+    two_close(session);
+
+    /* Also when the other object was to move and is still at its old id. */
+    if (two_setup(0, 0) != 0)
+        return -1;
+    CHECK(record_put(twoKeyType, ID_OTHER, &twoKeyAhead), "Other ahead");
+    if (two_open(&session, priv) != 0)
+        return -1;
+    failCommitAt = commitCnt;
+    rv = destroy_obj(session, "twoData");
+    failCommitAt = -1;
+    CHECK(rv == CKR_FUNCTION_FAILED, "Failed commit fails the destroy");
+    rv = funcList->C_DestroyObject(session, priv[1]);
+    CHECK_RV(rv, "Destroy the key before it signs");
+    CHECK(record_dead(twoKeyType, ID_DATA) &&
+          record_dead(twoKeyType, ID_OTHER) &&
+          record_dead(twoKeyType, ID_KEY), "No state left");
+    two_close(session);
+    return 0;
+}
+
+/* The state of the object that should sign is damaged, or another process
+ * clears it once the token is loaded. The other state is left alone, unless
+ * the damaged one claims to be further on and is destroyed. */
+static int two_records_damaged_test(int ahead)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv[2];
+    static SavedRecord bad;
+    static const SavedRecord dead = { { 0 }, 12 };
+    int i;
+
+    if (two_setup(0, 0) != 0)
+        return -1;
+    bad = ahead ? twoKeyAhead : twoKey;
+    bad.data[bad.len - 1] ^= 1;
+    CHECK(record_put(twoKeyType, ID_KEY, &bad), "Damage the record");
+    for (i = 0; i < 2; i++) {
+        if (two_open(&session, priv) != 0)
+            return -1;
+        CHECK(two_sign(session, priv[0]) == -1, "Damaged key does not sign");
+        CHECK(two_sign(session, priv[1]) == -1, "Nor does the other object");
+        CHECK(record_is(twoKeyType, ID_OTHER, &twoKey), "Good record kept");
+        if (i == 0)
+            two_close(session);
+        CHECK(record_is(twoKeyType, ID_OTHER, &twoKey) &&
+              record_is(twoKeyType, ID_KEY, &bad), "Both records kept");
+    }
+    rv = funcList->C_DestroyObject(session, priv[0]);
+    CHECK_RV(rv, "Destroy the damaged key");
+    CHECK(two_sign(session, priv[1]) == -1, "Not before a reload");
+    two_close(session);
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize again");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session");
+    CHECK(two_sign(session, priv[1]) == (ahead ? -1 : 1),
+          "Good state signs unless it may be behind");
+    two_close(session);
+
+    if (two_setup(0, 0) != 0 || two_open(&session, priv) != 0)
+        return -1;
+    CHECK(record_put(twoKeyType, ID_KEY, &dead), "Other process clears it");
+    CHECK(two_sign(session, priv[0]) == -1, "Cleared key does not sign");
+    CHECK(record_is(twoKeyType, ID_OTHER, &twoKey), "Moved state kept");
+    two_close(session);
+    if (two_open(&session, priv) != 0)
+        return -1;
+    CHECK(two_sign(session, priv[1]) == 1, "Moved key signs");
+    two_close(session);
+    return 0;
+}
+
+/* A reset right after the first write of the move: the object record at the new
+ * id is the moved key's, and the state there still the destroyed key's. The
+ * handle keeps finding the moved key when that moves again. */
+static int two_records_handle_test(int cleared)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv[2];
+
+    if (two_setup(0, 0) != 0)
+        return -1;
+    CHECK(record_put(twoKeyType, ID_OTHER, &twoOtherKey), "Other key's state");
+    if (cleared)
+        CHECK(store_drop(twoKeyType, ID_OTHER), "Other key without a state");
+    if (two_open(&session, priv) != 0)
+        return -1;
+    CHECK(priv[0] != priv[1], "Each object has its own handle");
+    rv = destroy_obj(session, "twoData");
+    CHECK_RV(rv, "Destroy moves the newest object");
+    CHECK(two_sign(session, priv[0]) == 1, "Moved key signs");
+    CHECK(two_sign(session, priv[1]) == (cleared ? -1 : 0),
+          "The other one signs with its own state");
+    two_close(session);
+    return 0;
+}
+
+/* Three objects with one key's state, as two such resets can leave. The one
+ * further on, neither the newest nor the oldest, signs. */
+static int three_records_test(int destroyFirst)
+{
+    CK_RV rv;
+    CK_SESSION_HANDLE session;
+    CK_OBJECT_HANDLE priv[2], newKey, found[4];
+    CK_OBJECT_CLASS privClass = CKO_PRIVATE_KEY;
+    CK_ATTRIBUTE tmpl = { CKA_CLASS, &privClass, sizeof(privClass) };
+    CK_ULONG i, id, cnt = 0;
+
+    if (two_setup(0, 0) != 0 || two_open(&session, priv) != 0)
+        return -1;
+    rv = two_gen(session, &newKey);
+    CHECK_RV(rv, "Create a third key");
+    two_close(session);
+    for (id = ID_OTHER; id <= ID_KEY + 1; id++) {
+        CHECK(record_put(WOLFPKCS11_STORE_OBJECT, id, &twoObj) &&
+              record_put(twoKeyType, id, (id == ID_KEY) ? &twoKeyAhead :
+                         &twoKey), "Lay out the records");
+    }
+    rv = pkcs11_init();
+    CHECK_RV(rv, "Initialize after a reset");
+    rv = open_user_session(&session);
+    CHECK_RV(rv, "Open user session after a reset");
+    rv = funcList->C_FindObjectsInit(session, &tmpl, 1);
+    CHECK_RV(rv, "Find init");
+    rv = funcList->C_FindObjects(session, found, 4, &cnt);
+    CHECK_RV(rv, "Find the private keys");
+    (void)funcList->C_FindObjectsFinal(session);
+    CHECK(cnt == 3 && found[1] == twoHandle && found[0] != found[1] &&
+          found[1] != found[2] && found[0] != found[2],
+          "Three keys with their own handles");
+    i = 0;
+    if (destroyFirst) {
+        rv = funcList->C_DestroyObject(session, found[i++]);
+        CHECK_RV(rv, "Destroy one that does not sign");
+        CHECK(record_is(twoKeyType, ID_OTHER, &twoKey), "Other record kept");
+    }
+    for (; i < cnt; i++) {
+        CHECK(two_sign(session, found[i]) == ((i == 1) ? 2 : -1),
+              "Only the one further on signs");
+    }
+    for (id = ID_OTHER; id <= ID_KEY + 1; id++) {
+        CHECK(record_dead(twoKeyType, id) == (id != ID_KEY),
+              "Only that state is left");
+    }
+    two_close(session);
+    return 0;
+}
+#endif /* WOLFPKCS11_LMS_PRIVATE */
+#endif
+
 int main(int argc, char* argv[])
 {
 #ifdef RUN_TEST
     int ret;
+    int i = 0;
 
     (void)argc;
     (void)argv;
+    (void)i;
 
 #ifdef WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT
     printf("Custom store test (close with commit status)\n");
@@ -1403,11 +1793,9 @@ int main(int argc, char* argv[])
     if (ret == 0)
         ret = hss_lost_record_test();
     if (ret == 0)
-        ret = hss_clear_remove_test();
+        ret = hss_clear_remove_test(0);
     if (ret == 0)
-        ret = hss_interrupted_move_test(0);
-    if (ret == 0)
-        ret = hss_interrupted_move_test(1);
+        ret = hss_clear_remove_test(1);
     if (ret == 0)
         ret = hss_failed_move_keygen_test();
     if (ret == 0)
@@ -1417,6 +1805,31 @@ int main(int argc, char* argv[])
     defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)
     if (ret == 0)
         ret = xmss_store_test();
+#endif
+#if (defined(WOLFPKCS11_LMS_PRIVATE) || defined(WOLFPKCS11_XMSS_PRIVATE)) && \
+    defined(WOLFPKCS11_CUSTOM_STORE_CLOSE_COMMIT)
+#ifdef WOLFPKCS11_LMS_PRIVATE
+    for (i = 0; ret == 0 && i < 2 * TWO_KINDS; i++)
+        ret = two_records_test(0, i % TWO_KINDS, i / TWO_KINDS);
+    if (ret == 0)
+        ret = two_records_keep_test();
+    if (ret == 0)
+        ret = two_records_damaged_test(0);
+    if (ret == 0)
+        ret = two_records_damaged_test(1);
+    if (ret == 0)
+        ret = three_records_test(0);
+    if (ret == 0)
+        ret = three_records_test(1);
+    if (ret == 0)
+        ret = two_records_handle_test(0);
+    if (ret == 0)
+        ret = two_records_handle_test(1);
+#endif
+#ifdef WOLFPKCS11_XMSS_PRIVATE
+    for (i = 0; ret == 0 && i < 2; i++)
+        ret = two_records_test(1, TWO_SAME, i);
+#endif
 #endif
     store_free();
     if (ret == 0)

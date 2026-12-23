@@ -352,6 +352,7 @@ struct WP11_Object {
     int statefulHomeId;                /* Store id + 1 of the last record     */
     int statefulHomeNext;              /* Store id + 1 once the pass commits  */
     byte statefulResealed;             /* Key data re-sealed but not stored   */
+    byte statefulCopy;                 /* Another object signs with this key  */
     byte statefulState;                /* Token RW, or token RO + storeLock   */
 #endif
 
@@ -648,9 +649,6 @@ typedef struct WP11_Token {
                                         * so the next one writes everything.
                                         * Not a bit-field: guarded by the
                                         * token lock, unlike userPinEmpty.   */
-    byte storeClear;                   /* Records of keys found twice at load
-                                        * are still to be cleared, by a pass
-                                        * that writes everything              */
     byte storePurge;                   /* Records the token does not use are
                                         * still to be removed                 */
     byte storeLoginDirty;              /* Failed login counts changed since

@@ -669,6 +669,10 @@ WP11_LOCAL int WP11_Session_AddObject(WP11_Session* session, int onToken,
  * set) when the object is still linked but has CKA_DESTROYABLE = CK_FALSE. The
  * object is left in place and must not be freed. */
 #define WP11_OBJECT_NOT_DESTROYABLE 2
+/* Returned by WP11_Session_RemoveObjectByHandle (only when checkDestroyable is
+ * set) when the state that a copy of the stateful key holds could not be
+ * cleared. The object is left in place and must not be freed. */
+#define WP11_OBJECT_COPY_LEFT 3
 WP11_LOCAL int WP11_Session_RemoveObjectByHandle(WP11_Session* session,
                               WP11_Object* object, CK_OBJECT_HANDLE handle,
                               int checkDestroyable);
