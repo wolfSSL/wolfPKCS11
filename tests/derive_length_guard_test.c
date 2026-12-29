@@ -274,10 +274,10 @@ cleanup:
 
 #ifndef NO_DH
 static CK_RV dh_derive(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE base,
-                       CK_ULONG len, CK_OBJECT_HANDLE* key)
+                       byte* peer, CK_ULONG peerLen, CK_ULONG len,
+                       CK_OBJECT_HANDLE* key)
 {
-    CK_MECHANISM mech = { CKM_DH_PKCS_DERIVE, dh_2048_peer,
-                          sizeof(dh_2048_peer) };
+    CK_MECHANISM mech = { CKM_DH_PKCS_DERIVE, peer, peerLen };
     CK_ATTRIBUTE tmpl[] = {
         { CKA_CLASS,       &secretKeyClass, sizeof(secretKeyClass) },
         { CKA_KEY_TYPE,    &genericKeyType, sizeof(genericKeyType) },
@@ -288,6 +288,38 @@ static CK_RV dh_derive(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE base,
     *key = CK_INVALID_HANDLE;
     return funcList->C_DeriveKey(session, &mech, base, tmpl,
                                  sizeof(tmpl) / sizeof(*tmpl), key);
+}
+
+/* A peer value outside 2 to p-2 is a bad mechanism parameter. */
+static void test_dh_peer(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE base)
+{
+    static const char* names[] = {
+        "DH peer value 0", "DH peer value 1", "DH peer value p-1",
+        "DH peer value p", "DH peer value p+1"
+    };
+    CK_RV rv;
+    CK_OBJECT_HANDLE key;
+    byte peer[sizeof(dh_ffdhe2048_p)];
+    int i;
+
+    for (i = 0; i < (int)(sizeof(names) / sizeof(*names)); i++) {
+        if (i < 2) {
+            XMEMSET(peer, 0, sizeof(peer));
+            peer[sizeof(peer) - 1] = (byte)i;
+        }
+        else {
+            /* The prime ends in 64 one bits, so p+1 carries over 8 bytes. */
+            XMEMCPY(peer, dh_ffdhe2048_p, sizeof(peer));
+            if (i == 2)
+                peer[sizeof(peer) - 1]--;
+            else if (i == 4) {
+                XMEMSET(peer + sizeof(peer) - 8, 0, 8);
+                peer[sizeof(peer) - 9]++;
+            }
+        }
+        rv = dh_derive(session, base, peer, sizeof(peer), 32, &key);
+        check_derive(session, rv, CKR_MECHANISM_PARAM_INVALID, &key, names[i]);
+    }
 }
 
 static void test_dh(CK_SESSION_HANDLE session)
@@ -316,11 +348,14 @@ static void test_dh(CK_SESSION_HANDLE session)
     if (rv != CKR_OK)
         return;
 
-    rv = dh_derive(session, base, 15, &key);
+    rv = dh_derive(session, base, dh_2048_peer, sizeof(dh_2048_peer), 15,
+                   &key);
     check_derive(session, rv, GUARD_RV(CKR_ATTRIBUTE_VALUE_INVALID), &key,
                  "15 byte protected DH key");
-    rv = dh_derive(session, base, 16, &key);
+    rv = dh_derive(session, base, dh_2048_peer, sizeof(dh_2048_peer), 16,
+                   &key);
     check_derive(session, rv, CKR_OK, &key, "16 byte protected DH key");
+    test_dh_peer(session, base);
 
     destroy_obj(session, &base);
 }
@@ -818,6 +853,12 @@ static void test_aes_cbc(CK_SESSION_HANDLE session)
     rv = aes_cbc_derive(session, base, 16, &key);
     check_derive(session, rv, CKR_OK, &key,
                  "16 byte protected AES-CBC derived key");
+    rv = aes_cbc_derive(session, base, 17, &key);
+    check_derive(session, rv, CKR_DATA_LEN_RANGE, &key,
+                 "AES-CBC data one byte short of the derived key");
+    rv = aes_cbc_derive(session, base, 32, &key);
+    check_derive(session, rv, CKR_DATA_LEN_RANGE, &key,
+                 "AES-CBC data one block short of the derived key");
 
     destroy_obj(session, &base);
 }

@@ -674,7 +674,7 @@ static CK_RV mldsa_sign_verify(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE privK
         ret = funcList->C_Verify(session, data, dataSz - 1, sig, sigSz);
         if (mech->mechanism == CKM_HASH_ML_DSA) {
             /* Invalid hash digest size is not allowed, so operation fails */
-            CHECK_CKR_FAIL(ret, CKR_FUNCTION_FAILED, "ML-DSA Verify bad data");
+            CHECK_CKR_FAIL(ret, CKR_DATA_LEN_RANGE, "ML-DSA Verify bad data");
         } else {
             /* Invalid data size results in invalid signature*/
             CHECK_CKR_FAIL(ret, CKR_SIGNATURE_INVALID, "ML-DSA Verify bad data");
@@ -1076,6 +1076,88 @@ static CK_RV test_mldsa_sig_fail(void* args)
 
     return ret;
 }
+
+#ifndef NO_SHA256
+/* A pre-hash of the wrong length, or weaker than the parameter set where
+ * wolfCrypt refuses that. */
+static CK_RV test_mldsa_prehash_codes(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_MECHANISM mech;
+    CK_HASH_SIGN_ADDITIONAL_CONTEXT hashCtx;
+    byte preHash[WC_SHA256_DIGEST_SIZE];
+    byte* sig = NULL;
+    CK_ULONG sigSz = 0;
+    int weakRefused = 0;
+
+    XMEMSET(preHash, 0x3C, sizeof(preHash));
+    XMEMSET(&hashCtx, 0, sizeof(hashCtx));
+    hashCtx.hedgeVariant = CKH_HEDGE_PREFERRED;
+    hashCtx.hash = CKM_SHA256;
+    mech.mechanism = CKM_HASH_ML_DSA;
+    mech.pParameter = &hashCtx;
+    mech.ulParameterLen = sizeof(hashCtx);
+
+    ret = gen_mldsa_keys(session, CKP_ML_DSA_65, &pub, &priv, NULL, 0, NULL, 0,
+                         0);
+    if (ret == CKR_OK) {
+        ret = funcList->C_SignInit(session, &mech, priv);
+        CHECK_CKR(ret, "HASH-ML-DSA Sign Init");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_Sign(session, preHash, sizeof(preHash), NULL,
+                               &sigSz);
+        CHECK_CKR(ret, "HASH-ML-DSA signature length");
+    }
+    if (ret == CKR_OK) {
+        sig = (byte*)XMALLOC(sigSz, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+        if (sig == NULL)
+            ret = CKR_HOST_MEMORY;
+        CHECK_CKR(ret, "HASH-ML-DSA signature buffer");
+    }
+    if (ret == CKR_OK) {
+        XMEMSET(sig, 0, sigSz);
+        ret = funcList->C_Sign(session, preHash, sizeof(preHash) - 1, sig,
+                               &sigSz);
+        CHECK_CKR_FAIL(ret, CKR_DATA_LEN_RANGE,
+                       "HASH-ML-DSA Sign short digest");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_SignInit(session, &mech, priv);
+        CHECK_CKR(ret, "HASH-ML-DSA Sign Init weak pre-hash");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_Sign(session, preHash, sizeof(preHash), sig, &sigSz);
+        /* wolfSSL before 5.9.6 accepts a weak pre-hash. */
+        if (ret != CKR_OK || LIBWOLFSSL_VERSION_HEX >= 0x05009006) {
+            weakRefused = 1;
+            CHECK_CKR_FAIL(ret, CKR_MECHANISM_PARAM_INVALID,
+                           "HASH-ML-DSA Sign weak pre-hash");
+        }
+    }
+    if (ret == CKR_OK && weakRefused) {
+        ret = funcList->C_VerifyInit(session, &mech, pub);
+        CHECK_CKR(ret, "HASH-ML-DSA Verify Init weak pre-hash");
+        if (ret == CKR_OK) {
+            ret = funcList->C_Verify(session, preHash, sizeof(preHash), sig,
+                                     sigSz);
+            CHECK_CKR_FAIL(ret, CKR_MECHANISM_PARAM_INVALID,
+                           "HASH-ML-DSA Verify weak pre-hash");
+        }
+    }
+
+    XFREE(sig, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    if (priv != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, priv);
+    if (pub != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, pub);
+
+    return ret;
+}
+#endif
 
 static CK_RV test_mldsa_create_invalid(void* args)
 {
@@ -5665,6 +5747,9 @@ static TEST_FUNC testFunc[] = {
     PKCS11TEST_FUNC_SESS_DECL(test_mldsa_gen_keys_token),
     PKCS11TEST_FUNC_SESS_DECL(test_mldsa_token_keys),
     PKCS11TEST_FUNC_SESS_DECL(test_mldsa_sig_fail),
+#ifndef NO_SHA256
+    PKCS11TEST_FUNC_SESS_DECL(test_mldsa_prehash_codes),
+#endif
     PKCS11TEST_FUNC_SESS_DECL(test_mldsa_create_invalid),
     PKCS11TEST_FUNC_SESS_DECL(test_mldsa_fixed_keys_expanded),
     PKCS11TEST_FUNC_SESS_DECL(test_mldsa_fixed_keys_seed),
