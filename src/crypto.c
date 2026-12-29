@@ -12268,9 +12268,9 @@ static CK_RV CheckUnwrapKeyAttrs(CK_ATTRIBUTE_PTR pTemplate, CK_ULONG ulCount,
  *          unwrapped, the template gives a value of the key (CKA_VALUE; an
  *          RSA key's CKA_MODULUS, CKA_PUBLIC_EXPONENT, CKA_PRIVATE_EXPONENT,
  *          CKA_PRIME_1, CKA_PRIME_2, CKA_EXPONENT_1, CKA_EXPONENT_2 or
- *          CKA_COEFFICIENT; or an EC key's non-empty CKA_EC_POINT), or the
+ *          CKA_COEFFICIENT; or an EC key's non-empty CKA_EC_POINT), the
  *          template's CKA_EC_PARAMS names another curve than the wrapped EC
- *          key.
+ *          key, or a secret key's CKA_VALUE_LEN is not the unwrapped length.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
  *          type of operation.
  *          CKR_FUNCTION_FAILED when the AES operation fails.
@@ -12553,6 +12553,14 @@ static CK_RV wp11_C_UnwrapKey(CK_SESSION_HANDLE hSession,
             if (rv == CKR_OK) {
                 rv = CreateObject(session, pTemplate, ulAttributeCount,
                                   WP11_NO_IMPLICIT_CLASS, &keyObj);
+            }
+            if (rv == CKR_OK) {
+                /* CreateObject checked that the value is a CK_ULONG. */
+                FindAttributeType(pTemplate, ulAttributeCount, CKA_VALUE_LEN,
+                                  &attr);
+                if (attr != NULL &&
+                        *(CK_ULONG*)attr->pValue != ulUnwrappedLen)
+                    rv = CKR_TEMPLATE_INCONSISTENT;
             }
             if (rv == CKR_OK) {
                 ret = WP11_Object_SetSecretKey(keyObj, keyData, keyDataLens);
