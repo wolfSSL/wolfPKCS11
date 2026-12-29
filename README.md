@@ -612,6 +612,15 @@ versions may need to update templates or error-handling:
   keys with the old PIN. Once this release has stored such keys, a store that
   an older wolfPKCS11 writes makes them unusable for good, so do not share the
   token store with an older release or roll it back to one.
+- A `CKA_CHECK_VALUE` in the template of a secret key is compared with the
+  key's own value. A match is accepted, and a mismatch, including an empty
+  value, returns `CKR_ATTRIBUTE_VALUE_INVALID` and creates or changes no key.
+  Key types without a check value, such as `CKK_HKDF`, ignore it. A build
+  that cannot compute the check value does not compare it either and accepts
+  any value: AES keys need `--enable-aesecb`, which is off by default, and
+  generic secrets need SHA-1. Before, every value was refused.
+  `CKM_TLS12_KEY_AND_MAC_DERIVE` compares it with each of the keys it creates.
+  An empty value does not turn the check value off, as PKCS#11 allows.
 
 One known gap remains: `CKM_RSA_PKCS_OAEP` does not support an empty message,
 although PKCS#11 and RFC 8017 allow one. wolfCrypt rejects it on both sides, so
