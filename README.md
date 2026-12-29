@@ -458,6 +458,13 @@ versions may need to update templates or error-handling:
 - `C_DeriveKey` returns `CKR_TEMPLATE_INCONSISTENT` for a template with
   `CKA_VALUE`, which PKCS#11 does not allow for a derived key. Its length was
   used to truncate the derived value.
+- `CKA_ALWAYS_AUTHENTICATE=CK_TRUE` is accepted for a private key that has
+  `CKA_PRIVATE=CK_TRUE`, and cannot be set back. Each sign or decrypt with the
+  key needs a `C_Login` with `CKU_CONTEXT_SPECIFIC` and the user PIN after the
+  init call; without it the operation ends with `CKR_USER_NOT_LOGGED_IN`.
+  Wrong PINs count toward the user PIN lockout, and the lockout logs the user
+  out. `C_DeriveKey`, `C_UnwrapKey` and `C_DecapsulateKey` have no init call,
+  so they refuse the key with `CKR_USER_NOT_LOGGED_IN`.
 - `C_CopyObject` enforces `CKA_COPYABLE` (returns `CKR_ACTION_PROHIBITED`
   on `CK_FALSE`).
 - `C_CopyObject` returns `CKR_ATTRIBUTE_READ_ONLY` when the template of a copy

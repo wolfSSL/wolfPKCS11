@@ -344,6 +344,12 @@ C_EXTRA_FLAGS="-DWOLFSSL_PUBLIC_MP -DWC_RSA_DIRECT"
 #define WP11_FLAG_NOT_DESTROYABLE      0x00400000
 #define WP11_FLAG_NOT_MODIFIABLE       0x00800000
 
+/* Context-specific login state of a session's operation. */
+#define WP11_AUTH_NONE                 0  /* Key does not require it */
+#define WP11_AUTH_NEEDED               1
+#define WP11_AUTH_CHECKING             2  /* PIN check in progress */
+#define WP11_AUTH_DONE                 3
+
 /* Flags for token. */
 #define WP11_TOKEN_FLAG_USER_PIN_SET   0x00000001
 #define WP11_TOKEN_FLAG_SO_PIN_SET     0x00000002
@@ -511,6 +517,7 @@ C_EXTRA_FLAGS="-DWOLFSSL_PUBLIC_MP -DWC_RSA_DIRECT"
 #define WP11_CTR_OVERFLOW_E             -14
 #define PIN_LOCKED_E                   -15
 #define PIN_BUSY_E                     -16
+#define NO_AUTH_OP_E                   -17
 
 
 typedef struct WP11_Object WP11_Object;
@@ -541,6 +548,10 @@ WP11_LOCAL int WP11_Slot_Has_Empty_Pin(WP11_Slot* slot);
 WP11_LOCAL int WP11_Slot_SOPin_IsSet(WP11_Slot* slot);
 WP11_LOCAL int WP11_Slot_SOLogin(WP11_Slot* slot, char* pin, int pinLen);
 WP11_LOCAL int WP11_Slot_UserLogin(WP11_Slot* slot, char* pin, int pinLen);
+WP11_LOCAL int WP11_Session_ContextLogin(WP11_Slot* slot,
+                                         WP11_Session* session, char* pin,
+                                         int pinLen);
+WP11_LOCAL int WP11_Session_NeedsAuth(WP11_Session* session);
 WP11_LOCAL int WP11_Slot_IsLoggedIn(WP11_Slot* slot);
 WP11_LOCAL int WP11_Slot_IsUserLoggedIn(WP11_Slot* slot);
 WP11_LOCAL void WP11_Slot_Logout(WP11_Slot* slot);
@@ -759,6 +770,7 @@ WP11_LOCAL int WP11_Object_IsCopyable(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsDestroyable(WP11_Object* object);
 WP11_LOCAL int WP11_Object_IsModifiable(WP11_Object* object);
 WP11_LOCAL word32 WP11_Object_GetFlags(WP11_Object* object);
+WP11_LOCAL int WP11_Object_IsAlwaysAuth(WP11_Object* object);
 
 #ifdef WOLFPKCS11_NSS
 WP11_LOCAL int WP11_Object_SetTrust(WP11_Object* object, unsigned char** data,

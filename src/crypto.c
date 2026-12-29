@@ -1274,6 +1274,11 @@ static int CheckKeyObject(WP11_Object* obj, CK_ATTRIBUTE_TYPE op)
             (objClass != CKO_DATA || op != CKA_DERIVE)) {
         return (int)CKR_KEY_HANDLE_INVALID;
     }
+    /* These have no init call for a context-specific login to follow. */
+    if ((op == CKA_DERIVE || op == CKA_UNWRAP || op == CKA_DECAPSULATE) &&
+            WP11_Object_IsAlwaysAuth(obj)) {
+        return (int)CKR_USER_NOT_LOGGED_IN;
+    }
     return CKR_OK;
 }
 
@@ -1705,12 +1710,6 @@ static CK_RV CheckAttributeUpdate(WP11_Session* session, WP11_Object* obj,
             WP11_Session_GetState(session) != WP11_APP_STATE_RW_SO) {
         return CKR_ATTRIBUTE_READ_ONLY;
     }
-    /* Context-specific login is not supported, so per-use authentication
-     * could not be enforced. */
-    if (attr->type == CKA_ALWAYS_AUTHENTICATE &&
-            *(CK_BBOOL*)attr->pValue == CK_TRUE) {
-        return CKR_ATTRIBUTE_VALUE_INVALID;
-    }
     /* Certificate attributes; NSS trust objects carry them too. */
     if ((attr->type == CKA_ISSUER || attr->type == CKA_SERIAL_NUMBER) &&
             objClass != CKO_CERTIFICATE
@@ -1767,6 +1766,40 @@ static CK_RV CheckAttributeUpdate(WP11_Session* session, WP11_Object* obj,
         }
     }
 
+    return CKR_OK;
+}
+
+/* CKA_ALWAYS_AUTHENTICATE is for private keys that have CKA_PRIVATE set
+ * (PKCS#11 v3.2 sec 4.10), and stays set so per-use login can't be dropped. */
+static CK_RV CheckAlwaysAuth(WP11_Object* obj, CK_ATTRIBUTE_PTR pTemplate,
+                             CK_ULONG ulCount, CK_BBOOL newObject)
+{
+    int i;
+    int before = !newObject && WP11_Object_IsAlwaysAuth(obj);
+    int after = before;
+#ifndef WOLFPKCS11_LEGACY_PRIVATE_FALSE_DEFAULT
+    int isPrivate = 1;
+#else
+    int isPrivate = 0;
+#endif
+
+    if (!newObject)
+        isPrivate = (WP11_Object_GetFlags(obj) & WP11_FLAG_PRIVATE) != 0;
+    for (i = 0; i < (int)ulCount; i++) {
+        if (pTemplate[i].type == CKA_ALWAYS_AUTHENTICATE)
+            after = *(CK_BBOOL*)pTemplate[i].pValue == CK_TRUE;
+        else if (pTemplate[i].type == CKA_PRIVATE)
+            isPrivate = *(CK_BBOOL*)pTemplate[i].pValue == CK_TRUE;
+    }
+
+    if (before && !after)
+        return CKR_ATTRIBUTE_READ_ONLY;
+    if (after) {
+        if (WP11_Object_GetClass(obj) != CKO_PRIVATE_KEY)
+            return CKR_ATTRIBUTE_VALUE_INVALID;
+        if (!isPrivate)
+            return CKR_TEMPLATE_INCONSISTENT;
+    }
     return CKR_OK;
 }
 
@@ -1938,6 +1971,9 @@ static CK_RV SetAttributeValue(WP11_Session* session, WP11_Object* obj,
         if (rv != CKR_OK)
             return rv;
     }
+    rv = CheckAlwaysAuth(obj, pTemplate, ulCount, newObject);
+    if (rv != CKR_OK)
+        return rv;
     rv = EncodeTemplates(pTemplate, ulCount, NULL, NULL);
     if (rv != CKR_OK)
         return rv;
@@ -5642,6 +5678,10 @@ static CK_RV wp11_C_Decrypt(CK_SESSION_HANDLE hSession,
     WP11_Session_GetObject(session, &obj);
     if (obj == NULL || !WP11_Session_IsOpCategoryInit(session, WP11_OP_DECRYPT))
         return CKR_OPERATION_NOT_INITIALIZED;
+    if (WP11_Session_NeedsAuth(session)) {
+        WP11_Session_AbortOp(session);
+        return CKR_USER_NOT_LOGGED_IN;
+    }
     if (WP11_Session_IsOpUpdated(session)) {
         WP11_Session_AbortOp(session);
         return CKR_FUNCTION_FAILED;
@@ -6138,6 +6178,10 @@ static CK_RV wp11_C_DecryptUpdate(CK_SESSION_HANDLE hSession,
     WP11_Session_GetObject(session, &obj);
     if (obj == NULL || !WP11_Session_IsOpCategoryInit(session, WP11_OP_DECRYPT))
         return CKR_OPERATION_NOT_INITIALIZED;
+    if (WP11_Session_NeedsAuth(session)) {
+        WP11_Session_AbortOp(session);
+        return CKR_USER_NOT_LOGGED_IN;
+    }
 
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {
@@ -6409,6 +6453,10 @@ static CK_RV wp11_C_DecryptFinal(CK_SESSION_HANDLE hSession,
     WP11_Session_GetObject(session, &obj);
     if (obj == NULL || !WP11_Session_IsOpCategoryInit(session, WP11_OP_DECRYPT))
         return CKR_OPERATION_NOT_INITIALIZED;
+    if (WP11_Session_NeedsAuth(session)) {
+        WP11_Session_AbortOp(session);
+        return CKR_USER_NOT_LOGGED_IN;
+    }
 
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {
@@ -7778,6 +7826,10 @@ static CK_RV wp11_C_Sign(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData,
     WP11_Session_GetObject(session, &obj);
     if (obj == NULL || !WP11_Session_IsOpCategoryInit(session, WP11_OP_SIGN))
         return CKR_OPERATION_NOT_INITIALIZED;
+    if (WP11_Session_NeedsAuth(session)) {
+        WP11_Session_AbortOp(session);
+        return CKR_USER_NOT_LOGGED_IN;
+    }
     if (WP11_Session_IsOpUpdated(session)) {
         WP11_Session_AbortOp(session);
         return CKR_FUNCTION_FAILED;
@@ -8258,6 +8310,10 @@ static CK_RV wp11_C_SignUpdate(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pPart,
     WP11_Session_GetObject(session, &obj);
     if (obj == NULL || !WP11_Session_IsOpCategoryInit(session, WP11_OP_SIGN))
         return CKR_OPERATION_NOT_INITIALIZED;
+    if (WP11_Session_NeedsAuth(session)) {
+        WP11_Session_AbortOp(session);
+        return CKR_USER_NOT_LOGGED_IN;
+    }
     if (!CK_ULONG_FITS_WORD32(ulPartLen)) {
         WP11_Session_AbortOp(session);
         return CKR_DATA_LEN_RANGE;
@@ -8425,6 +8481,10 @@ static CK_RV wp11_C_SignFinal(CK_SESSION_HANDLE hSession,
     WP11_Session_GetObject(session, &obj);
     if (obj == NULL || !WP11_Session_IsOpCategoryInit(session, WP11_OP_SIGN))
         return CKR_OPERATION_NOT_INITIALIZED;
+    if (WP11_Session_NeedsAuth(session)) {
+        WP11_Session_AbortOp(session);
+        return CKR_USER_NOT_LOGGED_IN;
+    }
 
     mechanism = WP11_Session_GetMechanism(session);
     switch (mechanism) {

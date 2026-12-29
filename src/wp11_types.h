@@ -604,6 +604,7 @@ struct WP11_Session {
     WP11_Object* retired;              /* Private objects invalidated by logout
                                         * and freed once nothing uses them    */
     byte opUpdated;                    /* Multi-part update called on op      */
+    byte authState;                    /* WP11_AUTH_* of the operation's key  */
     wc_HashAlg signHash;               /* Running hash for hash-and-sign      */
     enum wc_HashType signHashType;     /* Type of signHash, NONE when unused  */
 };

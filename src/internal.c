@@ -938,6 +938,7 @@ static void wp11_Session_FreeOp(WP11_Session* session)
     /* Ensure no stale bits remain after all cleanup. */
     session->init = 0;
     session->opUpdated = 0;
+    session->authState = WP11_AUTH_NONE;
 }
 
 /**
@@ -10883,6 +10884,8 @@ int WP11_Slot_OpenSession(WP11_Slot* slot, unsigned long flags, void* app,
 }
 
 static void wp11_Slot_Logout(WP11_Slot* slot);
+static void wp11_Slot_LogoutLocked(WP11_Slot* slot);
+static int wp11_LoginStateIsUser(int state);
 
 /**
  * Close a session associated with a slot.
@@ -12125,6 +12128,156 @@ void WP11_Slot_ObjectCallLeave(WP11_ObjectCalls* calls)
             WP11_Lock_UnlockRW(&slot->lock);
         }
     }
+}
+
+/**
+ * Return whether the session's operation waits for a context-specific login.
+ *
+ * @param  session  [in]  Session object.
+ * @return  1 when the key requires a login that has not been made.
+ *          0 otherwise.
+ */
+int WP11_Session_NeedsAuth(WP11_Session* session)
+{
+    return session->authState != WP11_AUTH_NONE &&
+           session->authState != WP11_AUTH_DONE;
+}
+
+/* Return whether the session is still open. Call with the slot locked. */
+static int wp11_Slot_HasSession(WP11_Slot* slot, const WP11_Session* session)
+{
+    const WP11_Session* curr = slot->session;
+
+    while (curr != NULL && curr != session)
+        curr = curr->next;
+    return curr != NULL && curr->inUse;
+}
+
+/**
+ * Authenticate the user for the session's active operation, whose key has
+ * CKA_ALWAYS_AUTHENTICATE set. Failures count toward the user PIN lockout,
+ * which logs the user out.
+ *
+ * @param  slot     [in]  Slot of session.
+ * @param  session  [in]  Session object. May be closed during the check.
+ * @param  pin      [in]  User PIN.
+ * @param  pinLen   [in]  Length of PIN.
+ * @return  NO_AUTH_OP_E when no active operation requires authentication.
+ *          PIN_NOT_SET_E when the user PIN is not set.
+ *          PIN_INVALID_E when the PIN is not correct or changed during the
+ *          check.
+ *          PIN_LOCKED_E when the user is locked out.
+ *          PIN_BUSY_E when the checks in progress use up the attempts left.
+ *          Other -ve value when hashing PIN fails.
+ *          0 on success.
+ */
+int WP11_Session_ContextLogin(WP11_Slot* slot, WP11_Session* session, char* pin,
+                              int pinLen)
+{
+    int ret = 0;
+#ifndef WOLFPKCS11_NO_TIME
+    time_t now;
+#endif
+    int pinChanged = 0;
+    int userPinLen = 0;
+    WP11_Token* token = &slot->token;
+    byte seed[PIN_SEED_SZ];
+    byte userPin[PIN_HASH_SZ];
+    byte hash[PIN_HASH_SZ];
+
+#ifndef WOLFPKCS11_NO_TIME
+    if (wc_GetTime(&now, sizeof(now)) != 0)
+        return PIN_INVALID_E;
+#endif
+
+    WP11_Lock_LockRW(&slot->lock);
+    /* A logout takes the key from the operation. */
+    if (!wp11_Slot_HasSession(slot, session) ||
+            session->authState == WP11_AUTH_NONE || session->curr == NULL) {
+        ret = NO_AUTH_OP_E;
+    }
+    if (ret == 0 && !(token->tokenFlags & WP11_TOKEN_FLAG_USER_PIN_SET))
+        ret = PIN_NOT_SET_E;
+#ifndef WOLFPKCS11_NO_TIME
+    if (ret == 0) {
+        ret = wp11_PinCheckReserve(token, &token->userFailedLogin,
+                                   &token->userPinInFlight,
+                                   token->userLastFailedLogin,
+                                   token->userFailLoginTimeout,
+                                   WP11_MAX_LOGIN_FAILS_USER, now);
+    }
+    if (ret == PIN_LOCKED_E && wp11_LoginStateIsUser(token->loginState))
+        wp11_Slot_Logout(slot);
+#endif
+    if (ret == 0) {
+        XMEMCPY(seed, token->userPinSeed, sizeof(seed));
+        XMEMCPY(userPin, token->userPin, sizeof(userPin));
+        userPinLen = token->userPinLen;
+        session->authState = WP11_AUTH_CHECKING;
+    }
+    WP11_Lock_UnlockRW(&slot->lock);
+
+    if (ret != 0) {
+    #ifndef WOLFPKCS11_NO_TIME
+        if (ret != NO_AUTH_OP_E)
+            wp11_Slot_StoreLockout(slot, 0);
+    #endif
+        return ret;
+    }
+
+#ifdef DEBUG_WOLFPKCS11
+    if (wp11_pinCheckHook != NULL)
+        wp11_pinCheckHook();
+#endif
+    /* Costly operation done out of lock. */
+    ret = HashPIN(pin, pinLen, seed, sizeof(seed), hash, sizeof(hash), slot);
+    if (ret == 0 && !WP11_ConstantCompare(hash, userPin, userPinLen))
+        ret = PIN_INVALID_E;
+
+    WP11_Lock_LockRW(&slot->lock);
+    WP11_Lock_LockRW(&token->lock);
+    if (ret == 0) {
+        pinChanged = !(token->tokenFlags & WP11_TOKEN_FLAG_USER_PIN_SET) ||
+                     XMEMCMP(seed, token->userPinSeed, sizeof(seed)) != 0;
+        if (pinChanged)
+            ret = PIN_INVALID_E;
+    }
+#ifndef WOLFPKCS11_NO_TIME
+    /* A PIN changed during the check is not a failed guess. */
+    if (wp11_PinCheckDone(&token->userFailedLogin, &token->userPinInFlight,
+                          &token->userLastFailedLogin,
+                          &token->userFailLoginTimeout,
+                          WP11_MAX_LOGIN_FAILS_USER, now,
+                          WP11_USER_LOGIN_FAIL_TIMEOUT,
+                          pinChanged ? BAD_STATE_E : ret)) {
+        wp11_Token_LoginChanged(token, 1);
+    }
+    if (ret == PIN_INVALID_E && !pinChanged &&
+            token->userFailedLogin >= WP11_MAX_LOGIN_FAILS_USER) {
+        ret = PIN_LOCKED_E;
+    }
+#endif
+    /* An operation started or ended during the check is not authenticated. */
+    if (wp11_Slot_HasSession(slot, session) &&
+            session->authState == WP11_AUTH_CHECKING && session->curr != NULL) {
+        session->authState = (ret == 0) ? WP11_AUTH_DONE : WP11_AUTH_NEEDED;
+    }
+    else if (ret == 0) {
+        ret = NO_AUTH_OP_E;
+    }
+    if (ret == PIN_LOCKED_E && wp11_LoginStateIsUser(token->loginState))
+        wp11_Slot_LogoutLocked(slot);
+    WP11_Lock_UnlockRW(&token->lock);
+    WP11_Lock_UnlockRW(&slot->lock);
+#ifndef WOLFPKCS11_NO_TIME
+    wp11_Slot_StoreLockout(slot, !pinChanged &&
+                           (ret == PIN_INVALID_E || ret == PIN_LOCKED_E));
+#endif
+
+    wc_ForceZero(hash, sizeof(hash));
+    wc_ForceZero(userPin, sizeof(userPin));
+
+    return ret;
 }
 
 /**
@@ -13979,6 +14132,7 @@ void WP11_Session_SetOpInitialized(WP11_Session* session, int init)
     wp11_Session_FreeSignHash(session);
     session->init = init;
     session->opUpdated = 0;
+    session->authState = WP11_AUTH_NONE;
 }
 
 /**
@@ -15467,6 +15621,9 @@ int WP11_Session_SetObject(WP11_Session* session, WP11_Object* object)
             WP11_Object_KeyState(object) != 0;
     }
     session->curr = ended ? NULL : object;
+    session->authState = WP11_AUTH_NONE;
+    if (!ended && object != NULL && WP11_Object_IsAlwaysAuth(object))
+        session->authState = WP11_AUTH_NEEDED;
     WP11_Lock_UnlockRO(&session->slot->lock);
 
     return ended ? BAD_STATE_E : 0;
@@ -16688,6 +16845,20 @@ int WP11_Object_IsModifiable(WP11_Object* object)
 word32 WP11_Object_GetFlags(WP11_Object* object)
 {
     return wp11_Object_Flags(object);
+}
+
+/**
+ * Return whether a key needs a context-specific login for each use. Only a
+ * private key has CKA_ALWAYS_AUTHENTICATE.
+ *
+ * @param  object  [in]  Object.
+ * @return  1 when each use must be authenticated.
+ *          0 otherwise.
+ */
+int WP11_Object_IsAlwaysAuth(WP11_Object* object)
+{
+    return WP11_Object_GetClass(object) == CKO_PRIVATE_KEY &&
+           (WP11_Object_GetFlags(object) & WP11_FLAG_ALWAYS_AUTHENTICATE) != 0;
 }
 
 #if !defined(NO_RSA) || defined(HAVE_ECC)
