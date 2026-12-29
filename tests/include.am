@@ -391,6 +391,11 @@ noinst_PROGRAMS += tests/login_pin_state_test
 tests_login_pin_state_test_SOURCES = tests/login_pin_state_test.c
 tests_login_pin_state_test_LDADD =
 
+check_PROGRAMS += tests/context_login_test
+noinst_PROGRAMS += tests/context_login_test
+tests_context_login_test_SOURCES = tests/context_login_test.c
+tests_context_login_test_LDADD =
+
 check_PROGRAMS += tests/slot_state_test
 noinst_PROGRAMS += tests/slot_state_test
 tests_slot_state_test_SOURCES = tests/slot_state_test.c
@@ -623,6 +628,7 @@ tests_nss_configdir_prefix_test_LDADD += src/libwolfpkcs11.la
 tests_logout_retire_test_LDADD += src/libwolfpkcs11.la
 tests_logout_key_ops_test_LDADD += src/libwolfpkcs11.la
 tests_login_pin_state_test_LDADD += src/libwolfpkcs11.la
+tests_context_login_test_LDADD += src/libwolfpkcs11.la
 tests_slot_state_test_LDADD += src/libwolfpkcs11.la
 tests_object_store_decode_test_LDADD += src/libwolfpkcs11.la
 tests_object_policy_integrity_test_LDADD += src/libwolfpkcs11.la
@@ -717,6 +723,7 @@ tests_nss_configdir_prefix_test_LDADD += src/libwolfpkcs11.la
 tests_logout_retire_test_LDADD += src/libwolfpkcs11.la
 tests_logout_key_ops_test_LDADD += src/libwolfpkcs11.la
 tests_login_pin_state_test_LDADD += src/libwolfpkcs11.la
+tests_context_login_test_LDADD += src/libwolfpkcs11.la
 tests_slot_state_test_LDADD += src/libwolfpkcs11.la
 tests_object_store_decode_test_LDADD += src/libwolfpkcs11.la
 tests_object_policy_integrity_test_LDADD += src/libwolfpkcs11.la

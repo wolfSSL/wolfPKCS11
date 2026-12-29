@@ -701,8 +701,7 @@ static void test_attr_length_range(CK_SESSION_HANDLE session)
 }
 
 #ifndef NO_AES
-/* Keys cannot be marked as requiring per-use authentication, which the token
- * does not enforce. */
+/* Only private keys can be marked as requiring per-use authentication. */
 static void test_always_authenticate_rejected(CK_SESSION_HANDLE session)
 {
     CK_RV rv;
