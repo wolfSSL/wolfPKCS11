@@ -19747,9 +19747,16 @@ static int wp11_Object_SetAttr(WP11_Object* object, CK_ATTRIBUTE_TYPE type,
         case CKA_HASH_OF_SUBJECT_PUBLIC_KEY:
         case CKA_HASH_OF_ISSUER_PUBLIC_KEY:
         case CKA_NAME_HASH_ALGORITHM:
-        case CKA_CHECK_VALUE:
             /* Fields are allowed, but not saved yet */
             if (object->objClass != CKO_CERTIFICATE) {
+                ret = BAD_FUNC_ARG;
+            }
+            break;
+        case CKA_CHECK_VALUE:
+            /* Computed when read, so not saved. The caller compares the value
+             * given for a secret key once the key is set. */
+            if (object->objClass != CKO_CERTIFICATE &&
+                    object->objClass != CKO_SECRET_KEY) {
                 ret = BAD_FUNC_ARG;
             }
             break;

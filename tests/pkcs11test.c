@@ -4472,10 +4472,12 @@ static CK_RV test_attributes_secret(void* args)
     return ret;
 }
 
-#if defined(HAVE_AESECB) || !defined(NO_SHA) || defined(WOLFPKCS11_HKDF)
+#if !defined(NO_AES) || !defined(NO_SHA) || defined(WOLFPKCS11_HKDF)
 /* Create a secret key and read CKA_CHECK_VALUE together with other attributes.
  * When expected is NULL the key type has no check value, so the attribute must
  * be reported as unavailable while the rest of the template is still filled.
+ * Then give the attribute when creating the key: only the expected value is
+ * taken, and a key type with no check value ignores it.
  */
 static CK_RV check_secret_key_check_value(CK_SESSION_HANDLE session,
     CK_KEY_TYPE keyType, unsigned char* keyData, CK_ULONG keyLen,
@@ -4503,6 +4505,15 @@ static CK_RV check_secret_key_check_value(CK_SESSION_HANDLE session,
     CK_RV expRet = (expected != NULL) ? CKR_OK : CKR_ATTRIBUTE_TYPE_INVALID;
     CK_ULONG expLen = (expected != NULL) ? sizeof(checkValue) :
                                            CK_UNAVAILABLE_INFORMATION;
+    CK_RV badRet = (expected != NULL) ? CKR_ATTRIBUTE_VALUE_INVALID : CKR_OK;
+    CK_BYTE givenValue[3];
+    CK_ATTRIBUTE giveTmpl[] = {
+        { CKA_CHECK_VALUE, givenValue,      sizeof(givenValue)     },
+        { CKA_CLASS,       &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,    &keyType,        sizeof(keyType)        },
+        { CKA_VALUE,       keyData,         keyLen                 },
+        { CKA_CHECK_VALUE, givenValue,      sizeof(givenValue)     },
+    };
 
     ret = funcList->C_CreateObject(session, keyTmpl, keyTmplCnt, &key);
     CHECK_CKR(ret, msg);
@@ -4541,12 +4552,57 @@ static CK_RV check_secret_key_check_value(CK_SESSION_HANDLE session,
 
     if (key != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, key);
+    key = CK_INVALID_HANDLE;
+
+    /* Before the key value and after it */
+    XMEMSET(givenValue, 0, sizeof(givenValue));
+    if (expected != NULL)
+        XMEMCPY(givenValue, expected, sizeof(givenValue));
+    if (ret == CKR_OK) {
+        ret = funcList->C_CreateObject(session, giveTmpl, 4, &key);
+        CHECK_CKR(ret, msg);
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_CreateObject(session, giveTmpl + 1, 4, &key);
+        CHECK_CKR(ret, msg);
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    /* Empty, too short, then a wrong last byte */
+    if (ret == CKR_OK) {
+        giveTmpl[4].ulValueLen = 0;
+        ret = funcList->C_CreateObject(session, giveTmpl + 1, 4, &key);
+        CHECK_CKR_FAIL(ret, badRet, msg);
+    }
+    if (ret == CKR_OK && key != CK_INVALID_HANDLE) {
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        giveTmpl[4].ulValueLen = sizeof(givenValue) - 1;
+        ret = funcList->C_CreateObject(session, giveTmpl + 1, 4, &key);
+        CHECK_CKR_FAIL(ret, badRet, msg);
+        giveTmpl[4].ulValueLen = sizeof(givenValue);
+    }
+    if (ret == CKR_OK && key != CK_INVALID_HANDLE) {
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        givenValue[2] ^= 0x01;
+        ret = funcList->C_CreateObject(session, giveTmpl + 1, 4, &key);
+        CHECK_CKR_FAIL(ret, badRet, msg);
+    }
+    if (key != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, key);
 
     return ret;
 }
 #endif
 
-#ifdef HAVE_AESECB
+#ifndef NO_AES
 static CK_RV test_secret_key_check_value(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
@@ -4555,10 +4611,17 @@ static CK_RV test_secret_key_check_value(void* args)
     unsigned char key256[32];
     int i;
 
+#ifdef HAVE_AESECB
     /* First three bytes of AES-ECB of a zero block under each key */
     static const unsigned char expAes128[] = { 0x00, 0x1B, 0x7D };
     static const unsigned char expAes192[] = { 0x91, 0x62, 0x51 };
     static const unsigned char expAes256[] = { 0xF2, 0x90, 0x00 };
+#else
+    /* No check value without AES-ECB */
+    static const unsigned char* expAes128 = NULL;
+    static const unsigned char* expAes192 = NULL;
+    static const unsigned char* expAes256 = NULL;
+#endif
 
     for (i = 0; i < (int)sizeof(key192); i++)
         key192[i] = (unsigned char)i;
@@ -19123,6 +19186,188 @@ static CK_RV test_concatenate_hybrid_hkdf(void* args)
 #endif
 
 #ifndef NO_SHA
+/* CKA_CHECK_VALUE given to the calls that take a template for a secret key
+ * other than C_CreateObject. */
+static CK_RV test_check_value_in_templates(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    CK_OBJECT_HANDLE base = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    unsigned char keyData[32];
+    CK_BYTE value[3];
+    CK_ATTRIBUTE cvTmpl[] = {
+        { CKA_LABEL,       (CK_BYTE_PTR)"kcv", 3             },
+        { CKA_CHECK_VALUE, value,              sizeof(value) },
+    };
+    CK_BYTE label[8];
+    CK_ATTRIBUTE labelTmpl[] = {
+        { CKA_LABEL, label, sizeof(label) },
+    };
+    CK_ULONG shortLen = 2;
+    CK_ULONG valueLen = sizeof(keyData);
+    CK_ATTRIBUTE keyTmpl[] = {
+        { CKA_CLASS,       &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,    &genericKeyType, sizeof(genericKeyType) },
+        { CKA_CHECK_VALUE, value,           sizeof(value)          },
+        { CKA_VALUE_LEN,   &valueLen,       sizeof(valueLen)       },
+    };
+    CK_MECHANISM genMech = { CKM_GENERIC_SECRET_KEY_GEN, NULL, 0 };
+#if defined(HAVE_AES_KEYWRAP) && !defined(WOLFPKCS11_NO_STORE)
+    CK_OBJECT_HANDLE wrapKey = CK_INVALID_HANDLE;
+    CK_MECHANISM wrapMech = { CKM_AES_KEY_WRAP, NULL, 0 };
+    byte wrapped[sizeof(keyData) + 8];
+    CK_ULONG wrappedLen = sizeof(wrapped);
+#endif
+#if defined(WOLFPKCS11_HKDF) && !defined(NO_SHA256)
+    CK_HKDF_PARAMS params = {
+        CK_TRUE, CK_TRUE, CKM_SHA256, CKF_HKDF_SALT_NULL,
+        NULL, 0, CK_INVALID_HANDLE, NULL, 0
+    };
+    CK_MECHANISM hkdfMech = { CKM_HKDF_DERIVE, &params, sizeof(params) };
+    CK_ATTRIBUTE noCvTmpl[] = {
+        { CKA_CLASS,       &secretKeyClass, sizeof(secretKeyClass) },
+        { CKA_KEY_TYPE,    &genericKeyType, sizeof(genericKeyType) },
+        { CKA_VALUE_LEN,   &valueLen,       sizeof(valueLen)       },
+    };
+#endif
+
+    XMEMSET(keyData, 0x5A, sizeof(keyData));
+
+    ret = get_generic_key(session, keyData, sizeof(keyData), CK_TRUE, &base);
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, base, &cvTmpl[1], 1);
+        CHECK_CKR(ret, "Get check value");
+    }
+
+    if (ret == CKR_OK) {
+        ret = funcList->C_CopyObject(session, base, cvTmpl, 2, &key);
+        CHECK_CKR(ret, "Copy with the check value");
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_SetAttributeValue(session, base, cvTmpl, 2);
+        CHECK_CKR(ret, "Set the check value");
+    }
+    if (ret == CKR_OK) {
+        value[0] ^= 0x01;
+        ret = funcList->C_CopyObject(session, base, cvTmpl, 2, &key);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "Copy with a wrong check value");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(key == CK_INVALID_HANDLE, ret, "No copy");
+    }
+    if (ret == CKR_OK) {
+        cvTmpl[0].pValue = (CK_BYTE_PTR)"new";
+        ret = funcList->C_SetAttributeValue(session, base, cvTmpl, 2);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "Set a wrong check value");
+        value[0] ^= 0x01;
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, base, labelTmpl, 1);
+        CHECK_CKR(ret, "Get label");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(labelTmpl[0].ulValueLen == 3 &&
+                   XMEMCMP(label, "kcv", 3) == 0, ret,
+                   "Label unchanged by a refused template");
+    }
+
+    /* A random key could match any three bytes, so give two. */
+    if (ret == CKR_OK) {
+        keyTmpl[2].ulValueLen = shortLen;
+        ret = funcList->C_GenerateKey(session, &genMech, keyTmpl, 4, &key);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "Generate with a short check value");
+        keyTmpl[2].ulValueLen = sizeof(value);
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(key == CK_INVALID_HANDLE, ret, "No generated key");
+    }
+
+#if defined(HAVE_AES_KEYWRAP) && !defined(WOLFPKCS11_NO_STORE)
+    if (ret == CKR_OK)
+        ret = get_aes_128_key(session, NULL, 0, &wrapKey);
+    if (ret == CKR_OK) {
+        ret = funcList->C_WrapKey(session, &wrapMech, wrapKey, base, wrapped,
+                                  &wrappedLen);
+        CHECK_CKR(ret, "Wrap key");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_UnwrapKey(session, &wrapMech, wrapKey, wrapped,
+                                    wrappedLen, keyTmpl, 3, &key);
+        CHECK_CKR(ret, "Unwrap with the check value");
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        value[0] ^= 0x01;
+        ret = funcList->C_UnwrapKey(session, &wrapMech, wrapKey, wrapped,
+                                    wrappedLen, keyTmpl, 3, &key);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "Unwrap with a wrong check value");
+        value[0] ^= 0x01;
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(key == CK_INVALID_HANDLE, ret, "No unwrapped key");
+    }
+    if (wrapKey != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, wrapKey);
+#endif
+
+#if defined(WOLFPKCS11_HKDF) && !defined(NO_SHA256)
+    if (ret == CKR_OK) {
+        ret = funcList->C_DeriveKey(session, &hkdfMech, base, noCvTmpl, 3,
+                                    &key);
+        CHECK_CKR(ret, "Derive");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, key, &cvTmpl[1], 1);
+        CHECK_CKR(ret, "Get derived key check value");
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_DeriveKey(session, &hkdfMech, base, keyTmpl, 4,
+                                    &key);
+        CHECK_CKR(ret, "Derive with the check value");
+        funcList->C_DestroyObject(session, key);
+        key = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        value[0] ^= 0x01;
+        ret = funcList->C_DeriveKey(session, &hkdfMech, base, keyTmpl, 4,
+                                    &key);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "Derive with a wrong check value");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(key == CK_INVALID_HANDLE, ret, "No derived key");
+    }
+#endif
+
+#ifndef NO_RSA
+    /* Private keys have no check value */
+    if (ret == CKR_OK)
+        ret = get_rsa_priv_key(session, NULL, 0, CK_FALSE, &key);
+    if (ret == CKR_OK) {
+        ret = funcList->C_SetAttributeValue(session, key, &cvTmpl[1], 1);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "Set a check value on a private key");
+    }
+#endif
+
+    if (key != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, key);
+    if (base != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, base);
+
+    return ret;
+}
+
 static CK_RV test_x509_check_value(void* args)
 {
     CK_RV ret = CKR_OK;
@@ -19700,6 +19945,17 @@ static CK_RV test_derive_tls12_key_and_mac_class(void* args)
     CK_ATTRIBUTE macGetTmpl[] = {
         {CKA_CLASS, &macClass, sizeof(macClass)},
     };
+#ifndef NO_SHA
+    CK_BYTE value[3];
+    CK_ATTRIBUTE valueTmpl[] = {
+        {CKA_KEY_TYPE, &genericKeyType, sizeof(genericKeyType)},
+        {CKA_SENSITIVE, &ckFalse, sizeof(ckFalse)},
+        {CKA_LABEL, (CK_BYTE_PTR)"tlskcv", 6},
+        {CKA_CHECK_VALUE, value, sizeof(value)},
+    };
+    CK_OBJECT_HANDLE found = CK_INVALID_HANDLE;
+    CK_ULONG foundCnt = 0;
+#endif
     CK_ATTRIBUTE keyGetTmpl[] = {
         {CKA_CLASS, &keyClass, sizeof(keyClass)},
     };
@@ -19730,6 +19986,13 @@ static CK_RV test_derive_tls12_key_and_mac_class(void* args)
         CHECK_COND(macClass == CKO_SECRET_KEY && keyClass == CKO_SECRET_KEY,
                    ret, "TLS key material is secret keys");
     }
+#ifndef NO_SHA
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, keyMat.hClientMacSecret,
+                                            &valueTmpl[3], 1);
+        CHECK_CKR(ret, "Get client MAC key check value");
+    }
+#endif
     if (keyMat.hClientMacSecret != CK_INVALID_HANDLE)
         funcList->C_DestroyObject(session, keyMat.hClientMacSecret);
     if (keyMat.hServerMacSecret != CK_INVALID_HANDLE)
@@ -19754,6 +20017,29 @@ static CK_RV test_derive_tls12_key_and_mac_class(void* args)
                    keyMat.hClientKey == CK_INVALID_HANDLE, ret,
                    "No TLS key material for a refused template");
     }
+#ifndef NO_SHA
+    /* The value is right for the first key only, which must not be added. */
+    if (ret == CKR_OK) {
+        ret = funcList->C_DeriveKey(session, &mech, premaster, valueTmpl,
+            sizeof(valueTmpl) / sizeof(*valueTmpl), &hDerivedKey);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "TLS key and MAC derive with one key's check value");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_FindObjectsInit(session, &valueTmpl[2], 1);
+        CHECK_CKR(ret, "Find TLS keys init");
+        if (ret == CKR_OK) {
+            ret = funcList->C_FindObjects(session, &found, 1, &foundCnt);
+            CHECK_CKR(ret, "Find TLS keys");
+            funcList->C_FindObjectsFinal(session);
+        }
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(foundCnt == 0 && keyMat.hClientMacSecret ==
+                   CK_INVALID_HANDLE, ret,
+                   "No TLS key material for a wrong check value");
+    }
+#endif
     if (ret == CKR_OK) {
         ret = funcList->C_DeriveKey(session, &mech, premaster, badBoolTmpl,
             sizeof(badBoolTmpl) / sizeof(*badBoolTmpl), &hDerivedKey);
@@ -22403,6 +22689,13 @@ static TEST_FUNC testFunc[] = {
 #endif
 #ifdef HAVE_AESECB
     PKCS11TEST_FUNC_SESS_DECL(test_aes_ecb_gen_key),
+#endif
+#ifdef HAVE_AESCMAC
+    PKCS11TEST_FUNC_SESS_DECL(test_aes_cmac),
+    PKCS11TEST_FUNC_SESS_DECL(test_aes_cmac_general),
+#endif
+#endif /* !NO_AES */
+#ifndef NO_AES
     PKCS11TEST_FUNC_SESS_DECL(test_secret_key_check_value),
 #endif
 #ifndef NO_SHA
@@ -22411,11 +22704,6 @@ static TEST_FUNC testFunc[] = {
 #ifdef WOLFPKCS11_HKDF
     PKCS11TEST_FUNC_SESS_DECL(test_hkdf_key_check_value),
 #endif
-#ifdef HAVE_AESCMAC
-    PKCS11TEST_FUNC_SESS_DECL(test_aes_cmac),
-    PKCS11TEST_FUNC_SESS_DECL(test_aes_cmac_general),
-#endif
-#endif /* !NO_AES */
 #ifndef NOSHA256
     PKCS11TEST_FUNC_SESS_DECL(test_digest),
 #endif
@@ -22571,6 +22859,7 @@ static TEST_FUNC testFunc[] = {
     PKCS11TEST_FUNC_SESS_DECL(test_pkcs5_pbkdf2_key_gen),
 #endif
 #ifndef NO_SHA
+    PKCS11TEST_FUNC_SESS_DECL(test_check_value_in_templates),
     PKCS11TEST_FUNC_SESS_DECL(test_x509_check_value),
 #endif
 };

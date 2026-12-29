@@ -1771,6 +1771,55 @@ static CK_RV CheckAttributeUpdate(WP11_Session* session, WP11_Object* obj,
 }
 
 /**
+ * Check a CKA_CHECK_VALUE given for a secret key against the key's own (PKCS#11
+ * 3.2 section 4.11). The key value must be set. A key type without a check
+ * value ignores the attribute.
+ *
+ * @param  obj        [in]  Object to check. Only secret keys are checked.
+ * @param  pTemplate  [in]  Template of attributes given for the object.
+ * @param  ulCount    [in]  Number of attribute triplets in template.
+ * @return  CKR_ATTRIBUTE_VALUE_INVALID when the check value does not match.
+ *          CKR_USER_NOT_LOGGED_IN when the key needs a login to be read.
+ *          CKR_FUNCTION_FAILED when the check value cannot be computed.
+ *          CKR_OK on success.
+ */
+static CK_RV CheckSecretKeyCheckValue(WP11_Object* obj,
+                                      CK_ATTRIBUTE_PTR pTemplate,
+                                      CK_ULONG ulCount)
+{
+    int ret;
+    int i;
+    int computed = 0;
+    byte checkValue[sizeof(CK_ULONG)];
+    CK_ULONG len = sizeof(checkValue);
+
+    if (WP11_Object_GetClass(obj) != CKO_SECRET_KEY)
+        return CKR_OK;
+
+    for (i = 0; i < (int)ulCount; i++) {
+        if (pTemplate[i].type != CKA_CHECK_VALUE)
+            continue;
+        if (!computed) {
+            ret = WP11_Object_GetAttr(obj, CKA_CHECK_VALUE, checkValue, &len);
+            if (ret == NOT_AVAILABLE_E)
+                return CKR_OK;
+            if (ret == CKR_ATTRIBUTE_SENSITIVE)
+                return UndecodedKeyRv(WP11_Object_GetSlot(obj));
+            if (ret != 0)
+                return CKR_FUNCTION_FAILED;
+            computed = 1;
+        }
+        if (pTemplate[i].pValue == NULL || pTemplate[i].ulValueLen != len ||
+                !WP11_ConstantCompare(checkValue, (byte*)pTemplate[i].pValue,
+                                      (int)len)) {
+            return CKR_ATTRIBUTE_VALUE_INVALID;
+        }
+    }
+
+    return CKR_OK;
+}
+
+/**
  * Set the values of the attributes into the object.
  *
  * @param  session    [in]  Session object.
@@ -1941,6 +1990,26 @@ static CK_RV SetAttributeValue(WP11_Session* session, WP11_Object* obj,
     rv = EncodeTemplates(pTemplate, ulCount, NULL, NULL);
     if (rv != CKR_OK)
         return rv;
+    /* A new key may get its value later, so AddObject checks that one. */
+    if (!newObject) {
+    #ifdef WOLFSSL_STM32U5_DHUK
+        /* The device and IV can change the key, and so its check value. */
+        CK_ATTRIBUTE* checkAttr = NULL;
+        CK_ATTRIBUTE* devAttr = NULL;
+        CK_ATTRIBUTE* ivAttr = NULL;
+
+        FindAttributeType(pTemplate, ulCount, CKA_CHECK_VALUE, &checkAttr);
+        FindAttributeType(pTemplate, ulCount, CKA_WOLFSSL_DEVID, &devAttr);
+        FindAttributeType(pTemplate, ulCount, CKA_WOLFSSL_DHUK_IV, &ivAttr);
+        if (objClass == CKO_SECRET_KEY && checkAttr != NULL &&
+                (devAttr != NULL || ivAttr != NULL)) {
+            return CKR_TEMPLATE_INCONSISTENT;
+        }
+    #endif
+        rv = CheckSecretKeyCheckValue(obj, pTemplate, ulCount);
+        if (rv != CKR_OK)
+            return rv;
+    }
 
     for (i = 0; i < cnt; i++) {
         for (j = 0; j < (int)ulCount; j++) {
@@ -2284,6 +2353,7 @@ static CK_RV AddObject(WP11_Session* session, WP11_Object* object,
                        CK_OBJECT_HANDLE_PTR phKey)
 {
     int ret;
+    CK_RV rv;
     CK_ATTRIBUTE* attr;
     int onToken = 0;
 
@@ -2295,6 +2365,10 @@ static CK_RV AddObject(WP11_Session* session, WP11_Object* object,
             return CKR_ATTRIBUTE_VALUE_INVALID;
         onToken = *(CK_BBOOL*)attr->pValue;
     }
+
+    rv = CheckSecretKeyCheckValue(object, pTemplate, ulCount);
+    if (rv != CKR_OK)
+        return rv;
 
     ret = WP11_Session_AddObject(session, onToken, object);
     if (ret == PIN_INVALID_E)
@@ -12937,6 +13011,11 @@ static int Tls12_Extract_Keys(WP11_Session* session,
         ptr += length;
     }
     XFREE(macTmpl, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    /* Check every key before one can be used. */
+    for (i = 0; i < 4 && ret == 0; i++) {
+        ret = (int)CheckSecretKeyCheckValue(keys[i], pTemplate,
+                                            ulAttributeCount);
+    }
     while (ret == 0 && added < 4) {
         ret = (int)AddObject(session, keys[added], pTemplate, ulAttributeCount,
                              handles[added]);

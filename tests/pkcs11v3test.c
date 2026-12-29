@@ -2661,6 +2661,79 @@ static CK_RV test_mlkem_encap_decap_fail(void* args)
     return ret;
 }
 
+#ifndef NO_SHA
+static CK_RV test_mlkem_check_value(void* args)
+{
+    CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
+    CK_RV ret;
+    CK_FUNCTION_LIST_3_2* funcListExt = (CK_FUNCTION_LIST_3_2*)funcList;
+    CK_OBJECT_HANDLE pub = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE secret = CK_INVALID_HANDLE;
+    CK_MECHANISM mech = { CKM_ML_KEM, NULL, 0 };
+    CK_OBJECT_CLASS secretClass = CKO_SECRET_KEY;
+    CK_KEY_TYPE genericKeyType = CKK_GENERIC_SECRET;
+    CK_BYTE value[3];
+    CK_ATTRIBUTE secretTmpl[] = {
+        { CKA_CLASS,       &secretClass,    sizeof(secretClass)    },
+        { CKA_KEY_TYPE,    &genericKeyType, sizeof(genericKeyType) },
+        { CKA_CHECK_VALUE, value,           sizeof(value)          },
+    };
+    CK_BYTE ct[768];
+    CK_ULONG ctLen = sizeof(ct);
+
+    ret = gen_mlkem_keys(session, CKP_ML_KEM_512, &pub, &priv, NULL, 0,
+                         NULL, 0, 0);
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, secretTmpl, 2,
+                                            ct, &ctLen, &secret);
+        CHECK_CKR(ret, "ML-KEM Encapsulate");
+    }
+    if (ret == CKR_OK) {
+        ret = funcList->C_GetAttributeValue(session, secret, &secretTmpl[2], 1);
+        CHECK_CKR(ret, "Get shared secret check value");
+        funcList->C_DestroyObject(session, secret);
+        secret = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        ret = funcListExt->C_DecapsulateKey(session, &mech, priv, secretTmpl, 3,
+                                            ct, ctLen, &secret);
+        CHECK_CKR(ret, "ML-KEM Decapsulate with the check value");
+        funcList->C_DestroyObject(session, secret);
+        secret = CK_INVALID_HANDLE;
+    }
+    if (ret == CKR_OK) {
+        value[0] ^= 0x01;
+        ret = funcListExt->C_DecapsulateKey(session, &mech, priv, secretTmpl, 3,
+                                            ct, ctLen, &secret);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "ML-KEM Decapsulate with a wrong check value");
+    }
+    if (ret == CKR_OK) {
+        /* The secret is random, so only a wrong length can't match. */
+        secretTmpl[2].ulValueLen = sizeof(value) - 1;
+        ctLen = sizeof(ct);
+        ret = funcListExt->C_EncapsulateKey(session, &mech, pub, secretTmpl, 3,
+                                            ct, &ctLen, &secret);
+        CHECK_CKR_FAIL(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+                       "ML-KEM Encapsulate with a short check value");
+    }
+    if (ret == CKR_OK) {
+        CHECK_COND(secret == CK_INVALID_HANDLE, ret,
+                   "No key for a wrong check value");
+    }
+
+    if (priv != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, priv);
+    if (pub != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, pub);
+    if (secret != CK_INVALID_HANDLE)
+        funcList->C_DestroyObject(session, secret);
+
+    return ret;
+}
+#endif
+
 static CK_RV test_mlkem_bad_mech_params(void* args)
 {
     CK_SESSION_HANDLE session = *(CK_SESSION_HANDLE*)args;
@@ -5695,6 +5768,9 @@ static TEST_FUNC testFunc[] = {
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_seed_invalid),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_create_invalid),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_encap_decap_fail),
+#ifndef NO_SHA
+    PKCS11TEST_FUNC_SESS_DECL(test_mlkem_check_value),
+#endif
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_bad_mech_params),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_secret_template_type),
     PKCS11TEST_FUNC_SESS_DECL(test_mlkem_secret_template_value),
