@@ -340,6 +340,104 @@ static void test_unwrap_failure_codes(CK_SESSION_HANDLE session)
     (void)tmplCnt;
 }
 
+#ifdef AES_UNWRAP_TEST
+/* A secret key's CKA_VALUE_LEN must be the length of the unwrapped value. */
+static void check_unwrap_value_len(CK_SESSION_HANDLE session,
+                                   CK_OBJECT_HANDLE kek, CK_MECHANISM* mech,
+                                   CK_KEY_TYPE type, const char* name)
+{
+    static const CK_ULONG badLens[] = { 0, 15, 24, 32 };
+    CK_RV rv;
+    CK_RV expected;
+    CK_OBJECT_HANDLE key = CK_INVALID_HANDLE;
+    CK_ULONG len = 16;
+    CK_ULONG gotLen = 0;
+    CK_ULONG i;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,     &secretClass, sizeof(secretClass) },
+        { CKA_KEY_TYPE,  &type,        sizeof(type)        },
+        { CKA_PRIVATE,   &ckFalse,     sizeof(ckFalse)     },
+        { CKA_VALUE_LEN, &len,         sizeof(len)         },
+    };
+    CK_ULONG tmplCnt = sizeof(tmpl) / sizeof(*tmpl);
+    CK_ATTRIBUTE get = { CKA_VALUE_LEN, &gotLen, sizeof(gotLen) };
+    byte value[16];
+    byte wrapped[32];
+    CK_ULONG wrappedLen = sizeof(wrapped);
+
+    printf("%s, key type 0x%lx\n", name, (unsigned long)type);
+    XMEMSET(value, 0x5a, sizeof(value));
+    rv = funcList->C_EncryptInit(session, mech, kek);
+    CHECK_RV(rv, "wrap init", CKR_OK);
+    if (rv == CKR_OK) {
+        rv = funcList->C_Encrypt(session, value, sizeof(value), wrapped,
+                                 &wrappedLen);
+        CHECK_RV(rv, "wrap a 16 byte value", CKR_OK);
+    }
+    if (rv != CKR_OK)
+        return;
+
+    rv = funcList->C_UnwrapKey(session, mech, kek, wrapped, wrappedLen, tmpl,
+                               tmplCnt, &key);
+    CHECK_RV(rv, "unwrap with the matching CKA_VALUE_LEN", CKR_OK);
+    if (rv == CKR_OK) {
+        rv = funcList->C_GetAttributeValue(session, key, &get, 1);
+        CHECK_RV(rv, "get CKA_VALUE_LEN", CKR_OK);
+        CHECK_TRUE(gotLen == sizeof(value), "unwrapped key length");
+        funcList->C_DestroyObject(session, key);
+    }
+
+    rv = funcList->C_UnwrapKey(session, mech, kek, wrapped, wrappedLen, tmpl,
+                               tmplCnt - 1, &key);
+    CHECK_RV(rv, "unwrap without CKA_VALUE_LEN", CKR_OK);
+    if (rv == CKR_OK)
+        funcList->C_DestroyObject(session, key);
+
+    for (i = 0; i < sizeof(badLens) / sizeof(*badLens); i++) {
+        len = badLens[i];
+        key = CK_INVALID_HANDLE;
+        printf("CKA_VALUE_LEN %lu\n", (unsigned long)len);
+        rv = funcList->C_UnwrapKey(session, mech, kek, wrapped, wrappedLen,
+                                   tmpl, tmplCnt, &key);
+        expected = CKR_TEMPLATE_INCONSISTENT;
+#ifndef WOLFPKCS11_NSS
+        /* No AES key has a length below 16. */
+        if (type == CKK_AES && len < 16)
+            expected = CKR_ATTRIBUTE_VALUE_INVALID;
+#endif
+        CHECK_RV(rv, "unwrap with another CKA_VALUE_LEN", expected);
+        CHECK_TRUE(key == CK_INVALID_HANDLE, "no key from the refused unwrap");
+        if (rv == CKR_OK)
+            funcList->C_DestroyObject(session, key);
+    }
+}
+
+static void test_unwrap_value_len(CK_SESSION_HANDLE session)
+{
+    CK_RV rv;
+    CK_OBJECT_HANDLE kek = CK_INVALID_HANDLE;
+    CK_MECHANISM padMech = { CKM_AES_CBC_PAD, (void*)aes_cbc_iv,
+                             sizeof(aes_cbc_iv) };
+#ifdef HAVE_AES_KEYWRAP
+    CK_MECHANISM kwMech = { CKM_AES_KEY_WRAP, NULL, 0 };
+#endif
+
+    rv = create_aes_unwrap_key(session, &kek);
+    CHECK_RV(rv, "create AES unwrapping key", CKR_OK);
+    if (rv != CKR_OK)
+        return;
+    check_unwrap_value_len(session, kek, &padMech, CKK_AES, "AES-CBC-PAD");
+    check_unwrap_value_len(session, kek, &padMech, CKK_GENERIC_SECRET,
+                           "AES-CBC-PAD");
+#ifdef HAVE_AES_KEYWRAP
+    check_unwrap_value_len(session, kek, &kwMech, CKK_AES, "AES key wrap");
+    check_unwrap_value_len(session, kek, &kwMech, CKK_GENERIC_SECRET,
+                           "AES key wrap");
+#endif
+    funcList->C_DestroyObject(session, kek);
+}
+#endif
+
 #ifdef TOKEN_TEST
 static const char* soPin = "password123456";
 static const char* userPin = "wolfpkcs11-test";
@@ -851,6 +949,9 @@ static int run_test(void)
         test_unwrap_wrapped_len_beyond_word32(session);
 #endif
         test_unwrap_failure_codes(session);
+#ifdef AES_UNWRAP_TEST
+        test_unwrap_value_len(session);
+#endif
         test_hkdf_keygen_matches_support(session);
 #if !defined(NO_RSA) && defined(WOLFSSL_KEY_GEN)
         test_rsa_keygen_exponent_range(session);
