@@ -22795,6 +22795,7 @@ static int wp11_DhAgreePadded(WP11_Object* priv, unsigned char* pub,
  *                             bytes, otherwise it is as long as the prime.
  * @param  priv      [in]      The private key.
  * @return  BUFFER_E when the buffer is shorter than the prime.
+ *          DH_CHECK_PUB_E when the peer's public value is not valid.
  *          Other -ve when derivation fails.
  *          0 on success.
  */
@@ -22814,6 +22815,12 @@ int WP11_Dh_Derive(unsigned char* pub, word32 pubLen, unsigned char* key,
         ret = BUFFER_E;
     if (ret == 0) {
         *keyLen = primeLen;
+        /* Only newer wolfSSL always checks the peer's value in wc_DhAgree. */
+        ret = wc_DhCheckPubKey(&priv->data.dhKey->params, pub, pubLen);
+        if (ret != 0 && ret != MEMORY_E)
+            ret = DH_CHECK_PUB_E;
+    }
+    if (ret == 0) {
         PRIVATE_KEY_UNLOCK();
 #ifdef WP11_HAVE_DH_AGREE_CT
         ret = wc_DhAgree_ct(&priv->data.dhKey->params, key, keyLen,

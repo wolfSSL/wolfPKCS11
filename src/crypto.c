@@ -7723,6 +7723,19 @@ static int StatefulSign(CK_MECHANISM_TYPE mechanism, unsigned char* data,
 }
 #endif
 
+#ifdef WOLFPKCS11_MLDSA
+/* Get the code for a wolfCrypt failure to sign or verify. CKM_HASH_ML_DSA
+ * takes a digest as data and names its hash in the mechanism parameter. */
+static CK_RV MldsaErrorRv(CK_MECHANISM_TYPE mechanism, int ret)
+{
+    if (mechanism == CKM_HASH_ML_DSA && ret == BAD_LENGTH_E)
+        return CKR_DATA_LEN_RANGE;
+    if (mechanism == CKM_HASH_ML_DSA && ret == BAD_FUNC_ARG)
+        return CKR_MECHANISM_PARAM_INVALID;
+    return CKR_FUNCTION_FAILED;
+}
+#endif
+
 /**
  * Sign the single-part data.
  *
@@ -7741,6 +7754,8 @@ static int StatefulSign(CK_MECHANISM_TYPE mechanism, unsigned char* data,
  *          CKR_DATA_LEN_RANGE when the data length is not valid for the
  *          mechanism.
  *          CKR_DATA_INVALID when raw RSA input is not below the modulus.
+ *          CKR_MECHANISM_PARAM_INVALID when CKM_HASH_ML_DSA's hash is too weak
+ *          for the key's parameter set.
  *          CKR_BUFFER_TOO_SMALL when the output length is too small for
  *          signature data.
  *          CKR_FUNCTION_FAILED when signing fails.
@@ -8033,6 +8048,10 @@ static CK_RV wp11_C_Sign(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData,
 
             ret = WP11_Mldsa_Sign(pData, (int)ulDataLen, pSignature,
                                   &sigLen, obj, session);
+            if (ret < 0) {
+                WP11_Session_AbortOp(session);
+                return MldsaErrorRv(mechanism, ret);
+            }
             *pulSignatureLen = sigLen;
             break;
 #endif
@@ -9128,7 +9147,10 @@ static int SigLenMismatch(CK_ULONG sigLen, word32 expLen)
  *          CKR_ARGUMENTS_BAD when pData or pSignature is NULL.
  *          CKR_OPERATION_NOT_INITIALIZED when C_VerifyInit has not been
  *          successfully called.
- *          CKR_DATA_LEN_RANGE when the data has the wrong length for raw RSA.
+ *          CKR_DATA_LEN_RANGE when the data has the wrong length for raw RSA
+ *          or CKM_HASH_ML_DSA.
+ *          CKR_MECHANISM_PARAM_INVALID when CKM_HASH_ML_DSA's hash is too weak
+ *          for the key's parameter set.
  *          CKR_SIGNATURE_LEN_RANGE when the signature has the wrong length.
  *          CKR_FUNCTION_FAILED when verification fails.
  *          CKR_MECHANISM_INVALID when wrong initialization function was used.
@@ -9379,6 +9401,10 @@ static CK_RV wp11_C_Verify(CK_SESSION_HANDLE hSession, CK_BYTE_PTR pData,
 
             ret = WP11_Mldsa_Verify(pSignature, (int)ulSignatureLen, pData,
                                     (int)ulDataLen, &stat, obj, session);
+            if (ret < 0) {
+                WP11_Session_AbortOp(session);
+                return MldsaErrorRv(mechanism, ret);
+            }
             break;
 #endif
 #ifdef WOLFPKCS11_LMS
@@ -13022,6 +13048,8 @@ static int ConcatCutsProtectedKey(WP11_Object* key, CK_ULONG off,
  *          valid for the operation.
  *          CKR_ATTRIBUTE_VALUE_INVALID when attribute value is not valid for
  *          data type.
+ *          CKR_DATA_LEN_RANGE when CKM_AES_CBC_ENCRYPT_DATA's data is shorter
+ *          than CKA_VALUE_LEN.
  *          CKR_DEVICE_MEMORY when dynamic memory allocation fails.
  *          CKR_FUNCTION_FAILED when setting an attribute fails.
  *          CKR_MECHANISM_INVALID when the mechanism is not supported with this
@@ -13330,7 +13358,10 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
             ret = WP11_Dh_Derive((unsigned char*)pMechanism->pParameter,
                                     (int)pMechanism->ulParameterLen, derivedKey,
                                     &keyLen, reqValueLen == 0, obj);
-            if (ret != 0)
+            /* The peer's value is the mechanism parameter. */
+            if (ret == DH_CHECK_PUB_E)
+                rv = CKR_MECHANISM_PARAM_INVALID;
+            else if (ret != 0)
                 rv = CKR_FUNCTION_FAILED;
             break;
 #endif
@@ -13765,8 +13796,10 @@ static CK_RV wp11_C_DeriveKey(CK_SESSION_HANDLE hSession,
                 (valueLenAttr->ulValueLen == sizeof(CK_ULONG))) {
             XMEMCPY(&reqValueLen, valueLenAttr->pValue, sizeof(CK_ULONG));
         }
-        if (reqValueLen > keyLen)
-            rv = CKR_ATTRIBUTE_VALUE_INVALID;
+        if (reqValueLen > keyLen) {
+            rv = (pMechanism->mechanism == CKM_AES_CBC_ENCRYPT_DATA) ?
+                CKR_DATA_LEN_RANGE : CKR_ATTRIBUTE_VALUE_INVALID;
+        }
 #ifndef WOLFPKCS11_NO_DERIVE_LENGTH_GUARD
         if (rv == CKR_OK && !concat &&
                 DerivedKeyTooShort(baseSensitive, baseExtractable,

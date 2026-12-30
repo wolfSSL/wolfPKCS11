@@ -1739,7 +1739,7 @@ static int test_derived_length_matches_template(CK_SESSION_HANDLE session)
     mech.pParameter = &cbcParams;
     mech.ulParameterLen = sizeof(cbcParams);
     ret = derive_generic(session, &mech, base, 2 * sizeof(plain), &derived);
-    CHECK_RV(ret, CKR_ATTRIBUTE_VALUE_INVALID,
+    CHECK_RV(ret, CKR_DATA_LEN_RANGE,
              "AES-CBC encrypt-data longer than the data rejected");
     destroy_obj(session, &base);
 #endif
