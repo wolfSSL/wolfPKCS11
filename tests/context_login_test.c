@@ -395,6 +395,7 @@ static void test_rsa(CK_SESSION_HANDLE session)
         { CKA_KEY_TYPE,         &rsaType,          sizeof(rsaType)           },
         { CKA_DECRYPT,          &ckTrue,           sizeof(ckTrue)            },
         { CKA_UNWRAP,           &ckTrue,           sizeof(ckTrue)            },
+        { CKA_PRIVATE,          &ckTrue,           sizeof(ckTrue)            },
         { CKA_ALWAYS_AUTHENTICATE, &ckTrue,        sizeof(ckTrue)            },
         { CKA_MODULUS,          rsa_2048_modulus,  sizeof(rsa_2048_modulus)  },
         { CKA_PRIVATE_EXPONENT, rsa_2048_priv_exp, sizeof(rsa_2048_priv_exp) },
