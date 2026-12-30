@@ -2044,11 +2044,13 @@ CK_RV C_SetOperationState(CK_SESSION_HANDLE hSession,
  *          already logged in.
  *          CKR_PIN_LEN_RANGE when the PIN length is out of range.
  *          CKR_PIN_INCORRECT when the PIN does not verify.
- *          CKR_PIN_LOCKED when the PIN is locked out.
+ *          CKR_PIN_LOCKED when the PIN is locked out, which a
+ *          CKU_CONTEXT_SPECIFIC login also answers by logging the user out.
  *          CKR_FUNCTION_FAILED when other PIN checks in progress use up the
  *          attempts left.
- *          CKR_OPERATION_NOT_INITIALIZED when using user type
- *          CKU_CONTEXT_SPECIFIC - user type not supported.
+ *          CKR_OPERATION_NOT_INITIALIZED when the user type is
+ *          CKU_CONTEXT_SPECIFIC and the session has no active operation with a
+ *          CKA_ALWAYS_AUTHENTICATE key.
  *          CKR_USER_TYPE_INVALID when other user type is specified.
  *          CKR_OK on success.
  */
@@ -2090,9 +2092,9 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession, CK_USER_TYPE userType,
         return rv;
     }
 
-    if (userType != CKU_SO && userType != CKU_USER) {
-        rv = (userType == CKU_CONTEXT_SPECIFIC) ?
-            CKR_OPERATION_NOT_INITIALIZED : CKR_USER_TYPE_INVALID;
+    if (userType != CKU_SO && userType != CKU_USER &&
+            userType != CKU_CONTEXT_SPECIFIC) {
+        rv = CKR_USER_TYPE_INVALID;
         WOLFPKCS11_LEAVE("C_Login", rv);
         return rv;
     }
@@ -2109,11 +2111,18 @@ CK_RV C_Login(CK_SESSION_HANDLE hSession, CK_USER_TYPE userType,
     if (userType == CKU_SO) {
         ret = WP11_Slot_SOLogin(slot, (char*)pPin, (int)ulPinLen);
     }
+    else if (userType == CKU_CONTEXT_SPECIFIC) {
+        ret = WP11_Session_ContextLogin(slot, session, (char*)pPin,
+                                        (int)ulPinLen);
+    }
     else {
         ret = WP11_Slot_UserLogin(slot, (char*)pPin, (int)ulPinLen);
     }
 
     switch (ret) {
+        case NO_AUTH_OP_E:
+            rv = CKR_OPERATION_NOT_INITIALIZED;
+            break;
         case LOGGED_IN_E:
             rv = CKR_USER_ALREADY_LOGGED_IN;
             break;
