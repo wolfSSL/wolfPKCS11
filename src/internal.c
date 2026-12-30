@@ -19619,6 +19619,9 @@ static int wp11_Object_OneWayRefused(WP11_Object* object,
         case CKA_WRAP_WITH_TRUSTED:
             return (flags & WP11_FLAG_WRAP_WITH_TRUSTED) != 0 &&
                    !*(CK_BBOOL*)data;
+        case CKA_ALWAYS_AUTHENTICATE:
+            return (flags & WP11_FLAG_ALWAYS_AUTHENTICATE) != 0 &&
+                   !*(CK_BBOOL*)data;
         case CKA_COPYABLE:
             return (flags & WP11_FLAG_NOT_COPYABLE) != 0 && *(CK_BBOOL*)data;
         case CKA_DESTROYABLE:

@@ -178,6 +178,11 @@ static void test_attribute(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE pub,
     CK_ATTRIBUTE off = { CKA_ALWAYS_AUTHENTICATE, &ckFalse, sizeof(ckFalse) };
     CK_ATTRIBUTE notPrivate = { CKA_PRIVATE, &ckFalse, sizeof(ckFalse) };
     CK_ATTRIBUTE copyable = { CKA_LABEL, keyId, sizeof(keyId) };
+    CK_ATTRIBUTE repeated[] = {
+        { CKA_ALWAYS_AUTHENTICATE, &ckFalse, sizeof(ckFalse) },
+        { CKA_CHECK_VALUE,         keyId,    sizeof(keyId)   },
+        { CKA_ALWAYS_AUTHENTICATE, &ckTrue,  sizeof(ckTrue)  },
+    };
 
     printf("--- attribute rules ---\n");
     CHECK_TRUE(always_auth(session, key) == CK_TRUE, "attribute reads true");
@@ -199,6 +204,11 @@ static void test_attribute(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE pub,
     if (rv == CKR_OK) {
         CHECK_TRUE(always_auth(session, other) == CK_TRUE,
                    "copy keeps the attribute");
+        rv = funcList->C_SetAttributeValue(session, other, repeated, 3);
+        CHECK_RV(rv, "turn a token key's attribute off and on",
+                 CKR_ATTRIBUTE_READ_ONLY);
+        CHECK_TRUE(always_auth(session, other) == CK_TRUE,
+                   "refused update keeps a token key's attribute");
         funcList->C_DestroyObject(session, other);
     }
 
@@ -209,10 +219,19 @@ static void test_attribute(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE pub,
     rv = gen_ec(session, CK_FALSE, CK_TRUE, CK_FALSE, &otherPub, &other);
     CHECK_RV(rv, "generate a key without the attribute", CKR_OK);
     if (rv == CKR_OK) {
+        rv = funcList->C_SetAttributeValue(session, other, repeated, 3);
+        CHECK_RV(rv, "conflicting values", CKR_TEMPLATE_INCONSISTENT);
+        CHECK_TRUE(always_auth(session, other) == CK_FALSE,
+                   "conflicting values change nothing");
         rv = funcList->C_SetAttributeValue(session, other, &on, 1);
         CHECK_RV(rv, "turn the attribute on", CKR_OK);
         CHECK_TRUE(always_auth(session, other) == CK_TRUE,
                    "attribute turned on");
+        rv = funcList->C_SetAttributeValue(session, other, repeated, 3);
+        CHECK_RV(rv, "turn a session key's attribute off and on",
+                 CKR_ATTRIBUTE_READ_ONLY);
+        CHECK_TRUE(always_auth(session, other) == CK_TRUE,
+                   "refused update keeps a session key's attribute");
         funcList->C_DestroyObject(session, other);
         funcList->C_DestroyObject(session, otherPub);
     }

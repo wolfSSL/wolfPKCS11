@@ -1776,7 +1776,8 @@ static CK_RV CheckAlwaysAuth(WP11_Object* obj, CK_ATTRIBUTE_PTR pTemplate,
 {
     int i;
     int before = !newObject && WP11_Object_IsAlwaysAuth(obj);
-    int after = before;
+    int on = 0;
+    int off = 0;
 #ifndef WOLFPKCS11_LEGACY_PRIVATE_FALSE_DEFAULT
     int isPrivate = 1;
 #else
@@ -1786,15 +1787,21 @@ static CK_RV CheckAlwaysAuth(WP11_Object* obj, CK_ATTRIBUTE_PTR pTemplate,
     if (!newObject)
         isPrivate = (WP11_Object_GetFlags(obj) & WP11_FLAG_PRIVATE) != 0;
     for (i = 0; i < (int)ulCount; i++) {
-        if (pTemplate[i].type == CKA_ALWAYS_AUTHENTICATE)
-            after = *(CK_BBOOL*)pTemplate[i].pValue == CK_TRUE;
+        if (pTemplate[i].type == CKA_ALWAYS_AUTHENTICATE) {
+            if (*(CK_BBOOL*)pTemplate[i].pValue == CK_TRUE)
+                on = 1;
+            else
+                off = 1;
+        }
         else if (pTemplate[i].type == CKA_PRIVATE)
             isPrivate = *(CK_BBOOL*)pTemplate[i].pValue == CK_TRUE;
     }
 
-    if (before && !after)
+    if (before && off)
         return CKR_ATTRIBUTE_READ_ONLY;
-    if (after) {
+    if (on && off)
+        return CKR_TEMPLATE_INCONSISTENT;
+    if (before || on) {
         if (WP11_Object_GetClass(obj) != CKO_PRIVATE_KEY)
             return CKR_ATTRIBUTE_VALUE_INVALID;
         if (!isPrivate)
