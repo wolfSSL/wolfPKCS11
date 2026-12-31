@@ -2226,6 +2226,20 @@ static CK_RV RefreshForObject(WP11_Session* session, CK_OBJECT_HANDLE hObject)
 }
 
 /**
+ * Load a token object's token again before a call that reads or uses the
+ * object, in read-only sessions too. The token is used as loaded when it cannot
+ * be loaded again.
+ *
+ * @param  session  [in]  Session object.
+ * @param  hObject  [in]  Handle of the object used.
+ */
+static void RefreshForRead(WP11_Session* session, CK_OBJECT_HANDLE hObject)
+{
+    if (WP11_Object_HandleOnToken(hObject))
+        (void)WP11_Slot_Refresh(WP11_Session_GetSlot(session));
+}
+
+/**
  * Take back an object that a failing call added. Other sessions may already
  * use it, so it is discarded like a destroyed object. One that a store without
  * a batch fails to let go of stays on the token.
@@ -3051,7 +3065,7 @@ static CK_RV wp11_C_CopyObject(CK_SESSION_HANDLE hSession,
         return rv;
     }
     /* Read the source as stored; the add checks a token target again. */
-    (void)RefreshForObject(session, hObject);
+    RefreshForRead(session, hObject);
     WP11_Session_NoteLogin(session);
 
     /* Need key type and whether object is to be on the token to create a new
@@ -3390,6 +3404,7 @@ static CK_RV wp11_C_GetObjectSize(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GetObjectSize", rv);
         return rv;
     }
+    RefreshForRead(session, hObject);
 
     ret = WP11_Object_Find(session, hObject, &obj);
     if (ret != 0) {
@@ -3472,6 +3487,7 @@ static CK_RV wp11_C_GetAttributeValue(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GetAttributeValue", rv);
         return rv;
     }
+    RefreshForRead(session, hObject);
 
     ret = WP11_Object_Find(session, hObject, &obj);
     if (ret != 0) {
@@ -3792,6 +3808,9 @@ CK_RV C_FindObjectsInit(CK_SESSION_HANDLE hSession,
         onToken = *(CK_BBOOL*)attr->pValue;
     }
 
+    /* The token is searched as loaded when it cannot be loaded again. */
+    if (onToken)
+        (void)WP11_Slot_Refresh(WP11_Session_GetSlot(session));
     ret = WP11_Session_Find(session, onToken, pTemplate, ulCount);
     if (ret != 0) {
         WP11_Session_FindFinal(session);
@@ -4018,6 +4037,7 @@ static CK_RV EncryptInit(CK_SESSION_HANDLE hSession,
         return rv;
     }
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
     if (ret != 0) {
         rv = CKR_KEY_HANDLE_INVALID;
@@ -5309,6 +5329,7 @@ static CK_RV DecryptInit(CK_SESSION_HANDLE hSession,
 #endif
     }
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
     if (ret != 0)
         return CKR_KEY_HANDLE_INVALID;
@@ -6820,6 +6841,7 @@ static CK_RV wp11_C_DigestKey(CK_SESSION_HANDLE hSession, CK_OBJECT_HANDLE hKey)
     if (!WP11_Session_IsOpInitialized(session, WP11_INIT_DIGEST))
         return CKR_OPERATION_NOT_INITIALIZED;
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
     if (ret != 0) {
         WP11_Session_AbortOp(session);
@@ -7331,6 +7353,7 @@ static CK_RV wp11_C_SignInit(CK_SESSION_HANDLE hSession,
 #endif
     }
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
 #ifdef WOLFSSL_MAXQ10XX_CRYPTO
     if ((ret != 0) && (hKey == 0) && (pMechanism->mechanism == CKM_ECDSA)) {
@@ -8637,6 +8660,7 @@ static CK_RV wp11_C_SignRecoverInit(CK_SESSION_HANDLE hSession,
         return rv;
     }
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
     if (ret != 0) {
         rv = CKR_KEY_HANDLE_INVALID;
@@ -8774,6 +8798,7 @@ static CK_RV wp11_C_VerifyInit(CK_SESSION_HANDLE hSession,
         return rv;
     }
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
     if (ret != 0) {
         rv = CKR_KEY_HANDLE_INVALID;
@@ -9938,6 +9963,7 @@ static CK_RV wp11_C_VerifyRecoverInit(CK_SESSION_HANDLE hSession,
         return CKR_MECHANISM_PARAM_INVALID;
     }
 
+    RefreshForRead(session, hKey);
     ret = WP11_Object_Find(session, hKey, &obj);
     if (ret != 0) {
         rv = CKR_KEY_HANDLE_INVALID;
@@ -11898,6 +11924,8 @@ static CK_RV wp11_C_WrapKey(CK_SESSION_HANDLE hSession,
         return rv;
     }
 
+    RefreshForRead(session,
+        WP11_Object_HandleOnToken(hKey) ? hKey : hWrappingKey);
     ret = WP11_Object_Find(session, hKey, &key);
     if (ret != 0)
         return CKR_KEY_HANDLE_INVALID;
@@ -12609,7 +12637,7 @@ CK_RV C_UnwrapKey(CK_SESSION_HANDLE hSession,
     /* Read the key as stored before its template is merged. */
     if (WP11_Library_IsInitialized() &&
             WP11_Session_Get(hSession, &session) == 0) {
-        (void)RefreshForObject(session, hUnwrappingKey);
+        RefreshForRead(session, hUnwrappingKey);
     }
     rv = BuildKeyTemplate(hSession, hUnwrappingKey, CK_INVALID_HANDLE,
                           CKA_UNWRAP_TEMPLATE, pTemplate, ulAttributeCount,
@@ -13907,7 +13935,7 @@ CK_RV C_DeriveKey(CK_SESSION_HANDLE hSession,
     /* Read the keys as stored before their templates are merged. */
     if (WP11_Library_IsInitialized() &&
             WP11_Session_Get(hSession, &session) == 0) {
-        (void)RefreshForObject(session,
+        RefreshForRead(session,
             WP11_Object_HandleOnToken(hBaseKey) ? hBaseKey : hOther);
     }
     rv = BuildKeyTemplate(hSession, hBaseKey, hOther, CKA_DERIVE_TEMPLATE,
@@ -14475,6 +14503,7 @@ static CK_RV wp11_C_EncapsulateKey(CK_SESSION_HANDLE hSession,
         pulCiphertextLen == NULL || ulAttributeCount > (CK_ULONG)INT_MAX)
         return CKR_ARGUMENTS_BAD;
 
+    RefreshForRead(session, hPublicKey);
     ret = WP11_Object_Find(session, hPublicKey, &pubObj);
     if (ret != 0)
         return CKR_KEY_HANDLE_INVALID;
@@ -14624,6 +14653,7 @@ static CK_RV wp11_C_DecapsulateKey(CK_SESSION_HANDLE hSession,
         phKey == NULL || ulAttributeCount > (CK_ULONG)INT_MAX)
         return CKR_ARGUMENTS_BAD;
 
+    RefreshForRead(session, hPrivateKey);
     ret = WP11_Object_Find(session, hPrivateKey, &privObj);
     if (ret != 0)
         return CKR_UNWRAPPING_KEY_HANDLE_INVALID;
