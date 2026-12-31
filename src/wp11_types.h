@@ -384,6 +384,8 @@ struct WP11_Object {
 #endif
 
     WP11_Lock* lock;                   /* Object specific lock                */
+    WP11_Lock keyLock;                 /* Held while an operation writes to
+                                        * the key                          */
 
     int devId;
     WP11_Object* next;                 /* Next object in linked list          */
