@@ -199,15 +199,16 @@ default file store, each signature takes a lock on the token directory and
 first reloads the state when another process, or a forked child, has signed
 since. When the lock file cannot be taken, the signature fails. A process that
 loaded the token before another process created, destroyed or changed an
-object loads the token again before its next change, login, search of token
-objects or read of one's attributes or size. Until then it can still sign,
-except with a key the other process moved, re-sealed after `C_SetPIN` or gave a
-new policy: those keys return `CKR_DEVICE_ERROR`. A signature started before
-the token was loaded again also returns `CKR_DEVICE_ERROR`; a new `C_SignInit`
-with the same handle signs from the current state. A signature first retries a
-store pass of its own that failed and is still pending; in a process that is
-behind another, that pass cannot succeed, so it cannot sign with any key until
-it initializes the library again.
+object loads the token again before its next change, login, `C_GetTokenInfo`,
+search of token objects or call that reads or uses one, `C_SignInit` included.
+Until then a signature already started can still finish, except with a key the
+other process moved, re-sealed after `C_SetPIN` or gave a new policy: those keys
+return `CKR_DEVICE_ERROR`. A signature started before the token was loaded again
+also returns `CKR_DEVICE_ERROR`; a new `C_SignInit` with the same handle signs
+from the current state. A signature first retries a store pass of its own that
+failed and is still pending; in a process that is behind another, that pass
+cannot succeed, so it cannot sign with any key until it initializes the library
+again.
 `C_DestroyObject` of any object other than the newest one moves the newest
 object into the freed place.
 `CKA_KEYS_REMAINING` shows the count as of the last signature in the
@@ -584,18 +585,19 @@ versions may need to update templates or error-handling:
   included, take the slot device id.
 - With the file store, a process that loaded the token before another process
   stored a change loads the token again before it changes the token, logs in,
-  searches token objects or reads the attributes or size of one, read-only
-  sessions included. Before, the two processes overwrote each other's changes,
-  and a search missed objects the other process created. Object handles stay
+  calls `C_GetTokenInfo`, searches token objects, or reads one or starts an
+  operation with it, read-only sessions included. Before, the two processes
+  overwrote each other's changes, a search missed objects the other process
+  created, and a key it destroyed could still be used. Object handles stay
   valid, and a login ends when the other process changed its PIN. An SO login
   also ends when the other process upgraded a token that an older wolfPKCS11
   created. A process that still holds a change it could not store cannot load
   the token again: until it initializes the library again, changing the token
   returns `CKR_TOKEN_WRITE_PROTECTED`, `C_GetTokenInfo` reports
-  `CKF_WRITE_PROTECTED` and `C_Finalize` fails. Searches and reads then use the
-  token as loaded, as they do when loading it again fails. Starting an
-  operation with a key does not load the token again, so a key the other
-  process destroyed can be used until one of the calls above.
+  `CKF_WRITE_PROTECTED` and `C_Finalize` fails. Other calls then use the token
+  as loaded, as they do when loading it again fails. An operation already
+  started with a key the other process destroyed ends when the token is loaded
+  again.
   Older wolfPKCS11 versions do not take part in this, so processes sharing a
   token directory should use the same version, and the `wp11_txn_*` files in
   that directory must not be removed while they run.

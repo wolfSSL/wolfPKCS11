@@ -375,25 +375,29 @@ static CK_RV find_by_id(CK_SESSION_HANDLE session, CK_OBJECT_CLASS cls,
     return ret;
 }
 
-/* Sign testMsg with the two-call length-query protocol; caller frees *sigOut. */
-static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv,
-    CK_BYTE** sigOut, CK_ULONG* sigLenOut)
+static CK_RV hss_sign_init(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv)
 {
-    CK_RV ret;
     CK_MECHANISM mech;
-    CK_ULONG sigLen = 0;
-    CK_BYTE* sig = NULL;
 
     mech.mechanism = CKM_HSS;
     mech.pParameter = NULL;
     mech.ulParameterLen = 0;
 
-    ret = funcList->C_SignInit(session, &mech, priv);
-    if (ret == CKR_OK) {
-        /* First call: NULL buffer -> length query, operation stays active. */
-        ret = funcList->C_Sign(session, (CK_BYTE*)testMsg, TEST_MSG_LEN, NULL,
-            &sigLen);
-    }
+    return funcList->C_SignInit(session, &mech, priv);
+}
+
+/* Sign testMsg in the operation hss_sign_init started, with the two-call
+ * length-query protocol; caller frees *sigOut. */
+static CK_RV hss_sign_started(CK_SESSION_HANDLE session, CK_BYTE** sigOut,
+    CK_ULONG* sigLenOut)
+{
+    CK_RV ret;
+    CK_ULONG sigLen = 0;
+    CK_BYTE* sig = NULL;
+
+    /* First call: NULL buffer -> length query, operation stays active. */
+    ret = funcList->C_Sign(session, (CK_BYTE*)testMsg, TEST_MSG_LEN, NULL,
+        &sigLen);
     if (ret == CKR_OK && sigLen == 0)
         ret = CKR_GENERAL_ERROR;
     if (ret == CKR_OK) {
@@ -411,6 +415,18 @@ static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv,
     else if (sig != NULL) {
         XFREE(sig, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     }
+    return ret;
+}
+
+/* Sign testMsg; caller frees *sigOut. */
+static CK_RV hss_sign(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv,
+    CK_BYTE** sigOut, CK_ULONG* sigLenOut)
+{
+    CK_RV ret;
+
+    ret = hss_sign_init(session, priv);
+    if (ret == CKR_OK)
+        ret = hss_sign_started(session, sigOut, sigLenOut);
     return ret;
 }
 
@@ -2688,6 +2704,54 @@ static CK_RV sign_leaves(CK_BYTE* id, CK_ULONG idLen, int count, int fd,
     return ret;
 }
 
+/* Sign in the operation started before another process's change, then in a new
+ * one, and write both results and the new signature's leaf to fd. */
+static int sign_after_change(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE priv,
+    int fd)
+{
+    unsigned long res[3] = { 0, 0, 0 };
+    CK_BYTE* sig = NULL;
+    CK_ULONG sigLen = 0;
+
+    res[0] = (unsigned long)hss_sign_started(session, &sig, &sigLen);
+    if (sig != NULL)
+        XFREE(sig, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    sig = NULL;
+    res[1] = (unsigned long)hss_sign(session, priv, &sig, &sigLen);
+    if (sig != NULL) {
+        res[2] = sig_leaf(sig);
+        XFREE(sig, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
+    return (write(fd, res, sizeof(res)) == (ssize_t)sizeof(res)) ? 0 : 2;
+}
+
+/* Check the results of sign_after_change: the signature started before the
+ * change failed, and the new one's leaf is not used again here. */
+static CK_RV check_sign_after_change(CK_SESSION_HANDLE session, CK_BYTE* id,
+    CK_ULONG idLen, const unsigned long* res)
+{
+    CK_RV ret;
+    CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
+    CK_BYTE* sig = NULL;
+    CK_ULONG sigLen = 0;
+
+    if (res[0] != CKR_DEVICE_ERROR || res[1] != CKR_OK) {
+        fprintf(stderr, "\nstarted sign returned %lx, new sign %lx - FAIL\n",
+            res[0], res[1]);
+        return CKR_GENERAL_ERROR;
+    }
+    ret = find_by_id(session, CKO_PRIVATE_KEY, id, idLen, &priv);
+    if (ret == CKR_OK)
+        ret = hss_sign(session, priv, &sig, &sigLen);
+    if (ret == CKR_OK && sig_leaf(sig) == res[2]) {
+        fprintf(stderr, "\nleaf %lu used twice - FAIL\n", res[2]);
+        ret = CKR_GENERAL_ERROR;
+    }
+    if (sig != NULL)
+        XFREE(sig, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    return ret;
+}
+
 /* Two processes signing with one key never share a leaf. */
 static CK_RV test_two_process_signing(void)
 {
@@ -3260,11 +3324,13 @@ static CK_RV test_policy_change_other_process(void)
         if (reopen_token(&session) != CKR_OK ||
                 find_by_id(session, CKO_PRIVATE_KEY, id, sizeof(id) - 1,
                     &priv) != CKR_OK ||
+                hss_sign_init(session, priv) != CKR_OK ||
                 write(fromA[1], &c, 1) != 1 || read(toA[0], &c, 1) != 1) {
             _exit(1);
         }
-        (void)hss_sign(session, priv, &sig, &sigLen);
-        _exit(0);
+        if (hss_sign_started(session, &sig, &sigLen) != CKR_DEVICE_ERROR)
+            _exit(2);
+        _exit(hss_sign(session, priv, &sig, &sigLen) == CKR_OK ? 0 : 3);
     }
     close(toA[0]);
     close(fromA[1]);
@@ -3447,9 +3513,7 @@ static CK_RV test_moved_key_old_record(void)
     CK_OBJECT_HANDLE oldPub = CK_INVALID_HANDLE, oldPriv = CK_INVALID_HANDLE;
     static CK_BYTE id[] = "hss-old-id";
     static CK_BYTE oldId[] = "hss-old-id-gone";
-    CK_BYTE* sig = NULL;
-    CK_ULONG sigLen = 0;
-    CK_RV childRv = CKR_OK;
+    unsigned long childRes[3] = { 0, 0, 0 };
     int toB[2], fromB[2];
     pid_t pid;
     int status = 0;
@@ -3487,15 +3551,11 @@ static CK_RV test_moved_key_old_record(void)
         if (reopen_token(&session) != CKR_OK ||
                 find_by_id(session, CKO_PRIVATE_KEY, id, sizeof(id) - 1,
                     &priv) != CKR_OK ||
+                hss_sign_init(session, priv) != CKR_OK ||
                 write(fromB[1], &c, 1) != 1 || read(toB[0], &c, 1) != 1) {
             _exit(1);
         }
-        childRv = hss_sign(session, priv, &sig, &sigLen);
-        if (write(fromB[1], &childRv, sizeof(childRv)) !=
-                (ssize_t)sizeof(childRv)) {
-            _exit(2);
-        }
-        _exit(0);
+        _exit(sign_after_change(session, priv, fromB[1]));
     }
     close(toB[0]);
     close(fromB[1]);
@@ -3533,8 +3593,8 @@ static CK_RV test_moved_key_old_record(void)
     if (ret == CKR_OK)
         (void)funcList->C_DestroyObject(session, oldPriv);
     if (write(toB[1], &c, 1) != 1 ||
-            read(fromB[0], &childRv, sizeof(childRv)) !=
-                (ssize_t)sizeof(childRv)) {
+            read(fromB[0], childRes, sizeof(childRes)) !=
+                (ssize_t)sizeof(childRes)) {
         ret = CKR_GENERAL_ERROR;
     }
     close(toB[1]);
@@ -3543,10 +3603,8 @@ static CK_RV test_moved_key_old_record(void)
             WEXITSTATUS(status) != 0)) {
         ret = CKR_GENERAL_ERROR;
     }
-    if (ret == CKR_OK && childRv != CKR_DEVICE_ERROR) {
-        fprintf(stderr, "\nsign from the old id returned %lx - FAIL\n",
-            (unsigned long)childRv);
-        ret = CKR_GENERAL_ERROR;
+    if (ret == CKR_OK) {
+        ret = check_sign_after_change(session, id, sizeof(id) - 1, childRes);
     }
     if (ret == CKR_OK)
         ret = find_by_id(session, CKO_PRIVATE_KEY, id, sizeof(id) - 1, &priv);
@@ -4694,9 +4752,7 @@ static CK_RV test_failed_move_old_id_reused(void)
         { CKA_TOKEN,    &ckTrue,      sizeof(ckTrue)      },
         { CKA_VALUE,    aesKey,       sizeof(aesKey)      },
     };
-    CK_BYTE* sig = NULL;
-    CK_ULONG sigLen = 0;
-    CK_RV childRv = CKR_OK;
+    unsigned long childRes[3] = { 0, 0, 0 };
     int toB[2], fromB[2];
     pid_t pid;
     int status = 0;
@@ -4727,15 +4783,11 @@ static CK_RV test_failed_move_old_id_reused(void)
         if (reopen_token(&session) != CKR_OK ||
                 find_by_id(session, CKO_PRIVATE_KEY, idB, sizeof(idB) - 1,
                     &privB) != CKR_OK ||
+                hss_sign_init(session, privB) != CKR_OK ||
                 write(fromB[1], &c, 1) != 1 || read(toB[0], &c, 1) != 1) {
             _exit(1);
         }
-        childRv = hss_sign(session, privB, &sig, &sigLen);
-        if (write(fromB[1], &childRv, sizeof(childRv)) !=
-                (ssize_t)sizeof(childRv)) {
-            _exit(2);
-        }
-        _exit(0);
+        _exit(sign_after_change(session, privB, fromB[1]));
     }
     close(toB[0]);
     close(fromB[1]);
@@ -4758,8 +4810,8 @@ static CK_RV test_failed_move_old_id_reused(void)
         CHECK_CKR(ret, "create AES key");
     }
     if (write(toB[1], &c, 1) != 1 ||
-            read(fromB[0], &childRv, sizeof(childRv)) !=
-                (ssize_t)sizeof(childRv)) {
+            read(fromB[0], childRes, sizeof(childRes)) !=
+                (ssize_t)sizeof(childRes)) {
         ret = CKR_GENERAL_ERROR;
     }
     close(toB[1]);
@@ -4768,10 +4820,8 @@ static CK_RV test_failed_move_old_id_reused(void)
             WEXITSTATUS(status) != 0)) {
         ret = CKR_GENERAL_ERROR;
     }
-    if (ret == CKR_OK && childRv != CKR_DEVICE_ERROR) {
-        fprintf(stderr, "\nsign from the old id returned %lx - FAIL\n",
-            (unsigned long)childRv);
-        ret = CKR_GENERAL_ERROR;
+    if (ret == CKR_OK) {
+        ret = check_sign_after_change(session, idB, sizeof(idB) - 1, childRes);
     }
     if (ret == CKR_OK) {
         ret = sign_verify_by_id(session, idB, sizeof(idB) - 1);
@@ -6129,6 +6179,9 @@ static CK_RV test_device_destroyed_elsewhere(void)
     CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE priv = CK_INVALID_HANDLE;
     static CK_BYTE id[] = "hss-device-gone";
+    CK_RV sret;
+    CK_BYTE* sig = NULL;
+    CK_ULONG sigLen = 0;
     pid_t pid;
     int status = 0;
 
@@ -6138,6 +6191,10 @@ static CK_RV test_device_destroyed_elsewhere(void)
     ret = gen_dev_key(&session, id, sizeof(id) - 1, &priv);
     if (ret == CKR_OK)
         ret = sign_expect(session, priv, CKR_OK, "first sign");
+    if (ret == CKR_OK) {
+        ret = hss_sign_init(session, priv);
+        CHECK_CKR(ret, "start a sign");
+    }
     if (ret == CKR_OK) {
         pid = fork();
         if (pid == 0) {
@@ -6161,8 +6218,17 @@ static CK_RV test_device_destroyed_elsewhere(void)
             ret = CKR_GENERAL_ERROR;
         }
     }
+    if (ret == CKR_OK) {
+        sret = hss_sign_started(session, &sig, &sigLen);
+        CHECK_CKR_FAIL(sret, CKR_DEVICE_ERROR, "started sign with a key "
+            "destroyed elsewhere");
+        if (sret != CKR_DEVICE_ERROR)
+            ret = CKR_GENERAL_ERROR;
+        if (sig != NULL)
+            XFREE(sig, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+    }
     if (ret == CKR_OK)
-        ret = sign_expect(session, priv, CKR_DEVICE_ERROR, "sign a key "
+        ret = sign_expect(session, priv, CKR_KEY_HANDLE_INVALID, "sign a key "
             "destroyed elsewhere");
     close_session(session);
     pkcs11_final();

@@ -3609,6 +3609,319 @@ static void test_read_sees_other_change(int read, CK_FLAGS flags)
     funcList->C_Finalize(NULL);
 }
 
+#if !defined(NO_AES) && defined(HAVE_AES_CBC) && !defined(NO_HMAC)
+#define USE_ENCRYPT         0
+#define USE_DECRYPT         1
+#define USE_DIGEST          2
+#define USE_SIGN            3
+#define USE_SIGN_RECOVER    4
+#define USE_VERIFY          5
+#define USE_VERIFY_RECOVER  6
+#define USE_WRAP            7
+#define USE_WRAP_WITH       8
+#define USE_UNWRAP          9
+#define USE_DERIVE          10
+#define USE_COPY            11
+#define USE_ENCAPSULATE     12
+#define USE_DECAPSULATE     13
+#define USE_CNT             14
+
+static const struct {
+    const char* name;
+    CK_RV rv;
+} useCall[USE_CNT] = {
+    { "C_EncryptInit",               CKR_KEY_HANDLE_INVALID            },
+    { "C_DecryptInit",               CKR_KEY_HANDLE_INVALID            },
+    { "C_DigestKey",                 CKR_KEY_HANDLE_INVALID            },
+    { "C_SignInit",                  CKR_KEY_HANDLE_INVALID            },
+    { "C_SignRecoverInit",           CKR_KEY_HANDLE_INVALID            },
+    { "C_VerifyInit",                CKR_KEY_HANDLE_INVALID            },
+    { "C_VerifyRecoverInit",         CKR_KEY_HANDLE_INVALID            },
+    { "C_WrapKey, key wrapped",      CKR_KEY_HANDLE_INVALID            },
+    { "C_WrapKey, wrapping key",     CKR_WRAPPING_KEY_HANDLE_INVALID   },
+    { "C_UnwrapKey",                 CKR_UNWRAPPING_KEY_HANDLE_INVALID },
+    { "C_DeriveKey",                 CKR_KEY_HANDLE_INVALID            },
+    { "C_CopyObject",                CKR_OBJECT_HANDLE_INVALID         },
+    { "C_EncapsulateKey",            CKR_KEY_HANDLE_INVALID            },
+    { "C_DecapsulateKey",            CKR_UNWRAPPING_KEY_HANDLE_INVALID },
+};
+static CK_OBJECT_HANDLE useKey[USE_CNT];
+
+static CK_RV create_use_key(CK_SESSION_HANDLE session, CK_KEY_TYPE type,
+                            CK_BBOOL token, CK_OBJECT_HANDLE* key)
+{
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,       &secretClass, sizeof(secretClass) },
+        { CKA_KEY_TYPE,    &type,        sizeof(type)        },
+        { CKA_VALUE,       reloadKey,    sizeof(reloadKey)   },
+        { CKA_TOKEN,       &token,       sizeof(token)       },
+        { CKA_SENSITIVE,   &ckFalse,     sizeof(ckFalse)     },
+        { CKA_EXTRACTABLE, &ckTrue,      sizeof(ckTrue)      },
+        { CKA_ENCRYPT,     &ckTrue,      sizeof(ckTrue)      },
+        { CKA_DECRYPT,     &ckTrue,      sizeof(ckTrue)      },
+        { CKA_SIGN,        &ckTrue,      sizeof(ckTrue)      },
+        { CKA_VERIFY,      &ckTrue,      sizeof(ckTrue)      },
+        { CKA_WRAP,        &ckTrue,      sizeof(ckTrue)      },
+        { CKA_UNWRAP,      &ckTrue,      sizeof(ckTrue)      },
+        { CKA_DERIVE,      &ckTrue,      sizeof(ckTrue)      },
+    };
+
+    return funcList->C_CreateObject(session, tmpl,
+                                    sizeof(tmpl) / sizeof(*tmpl), key);
+}
+
+#if defined(WOLFPKCS11_MLKEM) && defined(WOLFPKCS11_PKCS11_V3_2)
+#define TEST_USE_MLKEM
+
+static CK_RV create_use_mlkem(CK_SESSION_HANDLE session, CK_OBJECT_HANDLE* pub,
+                              CK_OBJECT_HANDLE* priv)
+{
+    CK_MECHANISM mech = { CKM_ML_KEM_KEY_PAIR_GEN, NULL, 0 };
+    CK_ML_KEM_PARAMETER_SET_TYPE paramSet = CKP_ML_KEM_768;
+    CK_ATTRIBUTE pubTmpl[] = {
+        { CKA_PARAMETER_SET, &paramSet, sizeof(paramSet) },
+        { CKA_ENCAPSULATE,   &ckTrue,   sizeof(ckTrue)   },
+        { CKA_TOKEN,         &ckTrue,   sizeof(ckTrue)   },
+    };
+    CK_ATTRIBUTE privTmpl[] = {
+        { CKA_DECAPSULATE,   &ckTrue,   sizeof(ckTrue)   },
+        { CKA_TOKEN,         &ckTrue,   sizeof(ckTrue)   },
+    };
+
+    return funcList->C_GenerateKeyPair(session, &mech, pubTmpl,
+        sizeof(pubTmpl) / sizeof(*pubTmpl), privTmpl,
+        sizeof(privTmpl) / sizeof(*privTmpl), pub, priv);
+}
+
+static CK_FUNCTION_LIST_3_2* func_list_3_2(void)
+{
+    CK_INTERFACE* interface = NULL;
+    CK_C_GetInterface get;
+
+#ifndef HAVE_PKCS11_STATIC
+    get = (CK_C_GetInterface)dlsym(dlib, "C_GetInterface");
+#else
+    get = C_GetInterface;
+#endif
+    if (get == NULL || get((CK_UTF8CHAR_PTR)"PKCS 11", NULL, &interface,
+                           0) != CKR_OK || interface == NULL) {
+        return NULL;
+    }
+    return (CK_FUNCTION_LIST_3_2*)interface->pFunctionList;
+}
+#endif
+
+/* Make the call named by use with key. live is a key that still exists. */
+static CK_RV use_key(CK_SESSION_HANDLE session, int use, CK_OBJECT_HANDLE key,
+                     CK_OBJECT_HANDLE live)
+{
+    CK_RV rv = CKR_GENERAL_ERROR;
+    static byte iv[16];
+    static byte data[1088];
+    CK_ULONG len = sizeof(data);
+    CK_OBJECT_HANDLE obj;
+    CK_MECHANISM cbc = { CKM_AES_CBC_PAD, iv, sizeof(iv) };
+    CK_MECHANISM sha = { CKM_SHA256, NULL, 0 };
+    CK_MECHANISM hmac = { CKM_SHA256_HMAC, NULL, 0 };
+    CK_MECHANISM rsa = { CKM_RSA_PKCS, NULL, 0 };
+    CK_AES_CBC_ENCRYPT_DATA_PARAMS params;
+    CK_MECHANISM derive = { CKM_AES_CBC_ENCRYPT_DATA, &params, sizeof(params) };
+    CK_ULONG valueLen = 16;
+    CK_ATTRIBUTE tmpl[] = {
+        { CKA_CLASS,     &secretClass, sizeof(secretClass) },
+        { CKA_KEY_TYPE,  &genericType, sizeof(genericType) },
+        { CKA_VALUE_LEN, &valueLen,    sizeof(valueLen)    },
+    };
+    CK_ATTRIBUTE copyTmpl = { CKA_TOKEN, &ckFalse, sizeof(ckFalse) };
+#ifdef TEST_USE_MLKEM
+    CK_FUNCTION_LIST_3_2* list = func_list_3_2();
+    CK_MECHANISM mlkem = { CKM_ML_KEM, NULL, 0 };
+#endif
+
+    XMEMSET(&params, 0, sizeof(params));
+    params.pData = data;
+    params.length = 16;
+    switch (use) {
+        case USE_ENCRYPT:
+            rv = funcList->C_EncryptInit(session, &cbc, key);
+            break;
+        case USE_DECRYPT:
+            rv = funcList->C_DecryptInit(session, &cbc, key);
+            break;
+        case USE_DIGEST:
+            rv = funcList->C_DigestInit(session, &sha);
+            if (rv == CKR_OK)
+                rv = funcList->C_DigestKey(session, key);
+            break;
+        case USE_SIGN:
+            rv = funcList->C_SignInit(session, &hmac, key);
+            break;
+        case USE_SIGN_RECOVER:
+            rv = funcList->C_SignRecoverInit(session, &rsa, key);
+            break;
+        case USE_VERIFY:
+            rv = funcList->C_VerifyInit(session, &hmac, key);
+            break;
+        case USE_VERIFY_RECOVER:
+            rv = funcList->C_VerifyRecoverInit(session, &rsa, key);
+            break;
+        case USE_WRAP:
+            rv = funcList->C_WrapKey(session, &cbc, live, key, data, &len);
+            break;
+        case USE_WRAP_WITH:
+            rv = funcList->C_WrapKey(session, &cbc, key, live, data, &len);
+            break;
+        case USE_UNWRAP:
+            rv = funcList->C_UnwrapKey(session, &cbc, key, data, 32, tmpl, 2,
+                                       &obj);
+            break;
+        case USE_DERIVE:
+            rv = funcList->C_DeriveKey(session, &derive, key, tmpl, 3, &obj);
+            break;
+        case USE_COPY:
+            rv = funcList->C_CopyObject(session, key, &copyTmpl, 1, &obj);
+            break;
+    #ifdef TEST_USE_MLKEM
+        case USE_ENCAPSULATE:
+            if (list != NULL) {
+                rv = list->C_EncapsulateKey(session, &mlkem, key, tmpl, 2,
+                                            data, &len, &obj);
+            }
+            break;
+        case USE_DECAPSULATE:
+            if (list != NULL) {
+                rv = list->C_DecapsulateKey(session, &mlkem, key, tmpl, 2,
+                                            data, sizeof(data), &obj);
+            }
+            break;
+    #endif
+        default:
+            break;
+    }
+    return rv;
+}
+
+/* Destroy the key of each index read from in, and answer each on out. */
+static int destroy_use_keys(CK_SLOT_ID slot, int in, int out)
+{
+    CK_RV rv = CKR_OK;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    byte c;
+
+    while (read(in, &c, 1) == 1) {
+        if (rv == CKR_OK && session == CK_INVALID_HANDLE) {
+            rv = lib_init();
+            if (rv == CKR_OK)
+                rv = user_session(slot, &session);
+        }
+        if (rv == CKR_OK)
+            rv = funcList->C_DestroyObject(session, useKey[c]);
+        c = (rv != CKR_OK);
+        if (write(out, &c, 1) != 1)
+            break;
+    }
+    close_session(session);
+    funcList->C_Finalize(NULL);
+    return rv != CKR_OK;
+}
+
+/* Each call that uses a token key refuses one another process destroyed, in a
+ * session opened with flags. */
+static void test_key_use_sees_other_change(CK_FLAGS flags)
+{
+    CK_RV rv;
+    CK_RV useRv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_OBJECT_HANDLE live = CK_INVALID_HANDLE;
+    CK_KEY_TYPE type;
+    CK_KEY_TYPE aes = CKK_AES;
+#ifdef TEST_USE_MLKEM
+    CK_OBJECT_HANDLE other;
+#endif
+    int toChild[2] = { -1, -1 };
+    int fromChild[2] = { -1, -1 };
+    pid_t pid = -1;
+    int status = -1;
+    int use;
+    byte c;
+
+    printf("\n--- key uses after another process's destroy, R/%s session ---\n",
+           (flags & CKF_RW_SESSION) ? "W" : "O");
+    for (use = 0; use < USE_CNT; use++)
+        useKey[use] = CK_INVALID_HANDLE;
+    rv = token_setup(&slot);
+    CHECK_RV(rv, "token setup", CKR_OK);
+    if (rv == CKR_OK)
+        rv = user_session(slot, &session);
+    for (use = 0; rv == CKR_OK && use <= USE_COPY; use++) {
+        type = (use == USE_DIGEST || use == USE_SIGN || use == USE_VERIFY) ?
+            genericType : aes;
+        rv = create_use_key(session, type, CK_TRUE, &useKey[use]);
+    }
+#ifdef TEST_USE_MLKEM
+    if (rv == CKR_OK)
+        rv = create_use_mlkem(session, &useKey[USE_ENCAPSULATE], &other);
+    if (rv == CKR_OK)
+        rv = create_use_mlkem(session, &other, &useKey[USE_DECAPSULATE]);
+#endif
+    CHECK_RV(rv, "create token keys", CKR_OK);
+    close_session(session);
+    session = CK_INVALID_HANDLE;
+    funcList->C_Finalize(NULL);
+
+    if (rv == CKR_OK && (pipe(toChild) != 0 || pipe(fromChild) != 0))
+        rv = CKR_GENERAL_ERROR;
+    if (rv == CKR_OK) {
+        pid = fork();
+        if (pid == 0) {
+            close(toChild[1]);
+            close(fromChild[0]);
+            _exit(destroy_use_keys(slot, toChild[0], fromChild[1]));
+        }
+        if (pid < 0)
+            rv = CKR_GENERAL_ERROR;
+    }
+    close_fd(&toChild[0]);
+    close_fd(&fromChild[1]);
+    if (rv == CKR_OK)
+        rv = lib_init();
+    if (rv == CKR_OK) {
+        rv = funcList->C_OpenSession(slot, CKF_SERIAL_SESSION | flags, NULL,
+                                     NULL, &session);
+    }
+    if (rv == CKR_OK) {
+        rv = funcList->C_Login(session, CKU_USER, (CK_UTF8CHAR_PTR)userPin,
+                               (CK_ULONG)XSTRLEN(userPin));
+    }
+    if (rv == CKR_OK)
+        rv = create_use_key(session, aes, CK_FALSE, &live);
+    CHECK_RV(rv, "login and session key", CKR_OK);
+    for (use = 0; rv == CKR_OK && use < USE_CNT; use++) {
+        if (useKey[use] == CK_INVALID_HANDLE)
+            continue;
+        c = (byte)use;
+        if (write(toChild[1], &c, 1) != 1 || read(fromChild[0], &c, 1) != 1 ||
+                c != 0) {
+            rv = CKR_GENERAL_ERROR;
+        }
+        CHECK_RV(rv, "other process destroys a key", CKR_OK);
+        if (rv == CKR_OK) {
+            useRv = use_key(session, use, useKey[use], live);
+            CHECK_RV(useRv, useCall[use].name, useCall[use].rv);
+        }
+    }
+    close_fd(&toChild[1]);
+    close_fd(&fromChild[0]);
+    if (pid > 0) {
+        CHECK_TRUE(waitpid(pid, &status, 0) == pid && status == 0,
+                   "other process exits");
+    }
+    close_session(session);
+    funcList->C_Finalize(NULL);
+}
+#endif
+
 /* A reload that cannot read what another process stored leaves the token in
  * memory as it was. */
 static void test_reload_failure_keeps_token(void)
@@ -3682,6 +3995,43 @@ static int change_wrong_login(CK_SLOT_ID slot)
     if (funcList->C_Finalize(NULL) != CKR_OK)
         code |= 2;
     return code;
+}
+
+/* C_GetTokenInfo shows a failed login another process stored. */
+static void test_token_info_sees_other_change(void)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_TOKEN_INFO info;
+    pid_t pid = -1;
+    int go = -1;
+
+    printf("\n--- token info after another process's change ---\n");
+    rv = token_setup(&slot);
+    CHECK_RV(rv, "token setup", CKR_OK);
+    funcList->C_Finalize(NULL);
+    if (rv == CKR_OK) {
+        pid = fork_changer(change_wrong_login, slot, &go);
+        if (pid < 0)
+            rv = CKR_GENERAL_ERROR;
+    }
+    if (rv == CKR_OK)
+        rv = lib_init();
+    if (rv == CKR_OK) {
+        rv = funcList->C_GetTokenInfo(slot, &info);
+        CHECK_TRUE(rv == CKR_OK && (info.flags & CKF_USER_PIN_COUNT_LOW) == 0,
+                   "no failed login before the change");
+    }
+    if (pid > 0) {
+        CHECK_TRUE(run_changer(pid, go) == 0,
+                   "other process stores a failed login");
+    }
+    if (rv == CKR_OK) {
+        rv = funcList->C_GetTokenInfo(slot, &info);
+        CHECK_TRUE(rv == CKR_OK && (info.flags & CKF_USER_PIN_COUNT_LOW) != 0,
+                   "token info shows the failed login");
+    }
+    funcList->C_Finalize(NULL);
 }
 
 /* Failed logins of two processes that reach the limit together lock the
@@ -6382,6 +6732,13 @@ static int run_tests(void)
     test_read_sees_other_change(READ_SIZE, 0);
     test_read_sees_other_change(READ_LABEL, CKF_RW_SESSION);
     test_read_sees_other_change(READ_LABEL, 0);
+#if !defined(NO_AES) && defined(HAVE_AES_CBC) && !defined(NO_HMAC)
+    test_key_use_sees_other_change(CKF_RW_SESSION);
+    test_key_use_sees_other_change(0);
+#endif
+#ifndef WOLFPKCS11_NO_TIME
+    test_token_info_sees_other_change();
+#endif
     test_reload_failure_keeps_token();
     test_failed_pin_change_reloads(0);
     test_failed_pin_change_reloads(1);

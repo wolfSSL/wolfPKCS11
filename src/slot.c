@@ -239,6 +239,8 @@ CK_RV C_GetTokenInfo(CK_SLOT_ID slotID, CK_TOKEN_INFO_PTR pInfo)
         return rv;
     }
 
+    /* The token is described as loaded when it cannot be loaded again. */
+    (void)WP11_Slot_Refresh(slot);
     XMEMCPY(pInfo, &tokenInfoTemplate, sizeof(tokenInfoTemplate));
     WP11_BlankPad(pInfo->manufacturerID, sizeof(pInfo->manufacturerID));
     WP11_BlankPad(pInfo->model, sizeof(pInfo->model));
