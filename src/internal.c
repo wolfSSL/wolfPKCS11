@@ -722,6 +722,44 @@ static int wp11_Object_NewSessionLock(WP11_Object* object)
     return ret;
 }
 
+#if defined(WOLFPKCS11_TPM) || defined(WOLFSSL_ECC_BLIND_K) || \
+    defined(WOLFSSL_MAXQ10XX_CRYPTO) || defined(WOLFSSL_KCAPI_ECC) || \
+    defined(WOLFSSL_SE050) || defined(WOLFSSL_SILABS_SE_ACCEL)
+    /* An ECDSA sign re-blinds the scalar or keeps device state in the key. */
+    #define WP11_EC_SIGN_WRITES_KEY
+#endif
+
+/**
+ * Lock a key for a wolfCrypt operation that writes to it.
+ *
+ * The object lock is only taken shared: token objects share one lock, and a
+ * thread waiting for it exclusively can be kept out by steady readers. So that
+ * threads waiting for the key are not such readers, the key lock goes first.
+ *
+ * A thread that holds the object lock shared may still take the key lock. One
+ * that holds it exclusively must not.
+ *
+ * @param  object  [in]  Key object.
+ */
+static WC_MAYBE_UNUSED void wp11_Object_LockKey(WP11_Object* object)
+{
+    WP11_Lock_LockRW(&object->keyLock);
+    if (object->lock != NULL)
+        WP11_Lock_LockRO(object->lock);
+}
+
+/**
+ * Unlock a key locked with wp11_Object_LockKey.
+ *
+ * @param  object  [in]  Key object.
+ */
+static WC_MAYBE_UNUSED void wp11_Object_UnlockKey(WP11_Object* object)
+{
+    if (object->lock != NULL)
+        WP11_Lock_UnlockRO(object->lock);
+    WP11_Lock_UnlockRW(&object->keyLock);
+}
+
 /**
  * Get the operation flags of an object under its lock, which for a token
  * object is the token lock.
@@ -3925,6 +3963,7 @@ int WP11_ConstantCompare(const byte* a, const byte* b, int length)
  * @param  type     [in]   Type of Object.
  * @param  object   [out]  New Object object.
  * @return  MEMORY_E when dynamic memory allocation fails.
+ *          BAD_MUTEX_E when the key lock cannot be initialized.
  *          0 on success.
  */
 static int wp11_Object_New(WP11_Slot* slot, CK_KEY_TYPE type,
@@ -3939,6 +3978,13 @@ static int wp11_Object_New(WP11_Slot* slot, CK_KEY_TYPE type,
 
     if (ret == 0) {
         XMEMSET(obj, 0, sizeof(*obj));
+        ret = WP11_Lock_Init(&obj->keyLock);
+        if (ret != 0) {
+            XFREE(obj, NULL, DYNAMIC_TYPE_TMP_BUFFER);
+            obj = NULL;
+        }
+    }
+    if (ret == 0) {
         obj->type = type;
         obj->onToken = 0;
         obj->slot = slot;
@@ -4166,6 +4212,7 @@ int wp11_Object_AllocateTypeData(WP11_Object* object)
  * @param  type     [in]   Type of Object.
  * @param  object   [out]  New Object object.
  * @return  MEMORY_E when dynamic memory allocation fails.
+ *          BAD_MUTEX_E when the key lock cannot be initialized.
  *          0 on success.
  */
 int WP11_Object_New(WP11_Session* session, CK_KEY_TYPE type,
@@ -4349,7 +4396,9 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
         /* Handle TPM keys - copy tpmKey structure directly */
         if (src->opFlag & WP11_FLAG_TPM) {
             /* Copy the TPM key blob structure directly */
+            WP11_Lock_LockRW(&src->keyLock);
             XMEMCPY(dest->tpmKey, src->tpmKey, sizeof(WOLFTPM2_KEYBLOB));
+            WP11_Lock_UnlockRW(&src->keyLock);
 
             /* Initialize TPM handle to NULL for the destination */
             dest->tpmKey->handle.hndl = TPM_RH_NULL;
@@ -4493,6 +4542,9 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                     if (ret != 0)
                         break;
 
+                    /* A blinded scalar is unblinded into the key. */
+                    WP11_Lock_LockRW(&src->keyLock);
+
                     /* Determine if this is a private or public key and get DER
                      * size */
                     if (src->objClass == CKO_PRIVATE_KEY) {
@@ -4533,6 +4585,7 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                             ret = 0;
                         }
                     }
+                    WP11_Lock_UnlockRW(&src->keyLock);
 
                     if (ret == 0) {
                         /* Decode the DER data into the destination key */
@@ -4657,8 +4710,10 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                             ret = MEMORY_E;
                     }
 
-                    /* Encode source key */
+                    /* Encode source key. This writes to the key: see
+                     * WP11_Object_GetAttr. */
                     if (ret == 0) {
+                        WP11_Lock_LockRW(&src->keyLock);
                         if (src->objClass == CKO_PRIVATE_KEY) {
                             PRIVATE_KEY_UNLOCK();
                             ret = wc_MlKemKey_EncodePrivateKey(
@@ -4669,6 +4724,7 @@ int WP11_Object_Copy(WP11_Object *src, WP11_Object *dest)
                             ret = wc_MlKemKey_EncodePublicKey(
                                 src->data.mlKemKey, buf, bufSz);
                         }
+                        WP11_Lock_UnlockRW(&src->keyLock);
                     }
 
                     /* Init destination key and decode */
@@ -15921,6 +15977,7 @@ void WP11_Object_Free(WP11_Object* object)
         WP11_Lock_Free(object->lock);
         XFREE(object->lock, NULL, DYNAMIC_TYPE_TMP_BUFFER);
     }
+    WP11_Lock_Free(&object->keyLock);
     /* Dispose of object. */
     XFREE(object, NULL, DYNAMIC_TYPE_TMP_BUFFER);
 }
@@ -19187,7 +19244,10 @@ int WP11_Object_GetAttr(WP11_Object* object, CK_ATTRIBUTE_TYPE type, byte* data,
 #endif
 #ifdef HAVE_ECC
                         case CKK_EC:
+                            /* A blinded scalar is unblinded into the key. */
+                            WP11_Lock_LockRW(&object->keyLock);
                             ret = EcObject_GetAttr(object, type, data, len);
+                            WP11_Lock_UnlockRW(&object->keyLock);
                             break;
 #endif
 #ifdef WOLFPKCS11_MLDSA
@@ -19202,7 +19262,11 @@ int WP11_Object_GetAttr(WP11_Object* object, CK_ATTRIBUTE_TYPE type, byte* data,
 #endif
 #ifdef WOLFPKCS11_MLKEM
                         case CKK_ML_KEM:
+                            /* Encoding stores the public key's hash in the
+                             * key. */
+                            WP11_Lock_LockRW(&object->keyLock);
                             ret = MlKemObject_GetAttr(object, type, data, len);
+                            WP11_Lock_UnlockRW(&object->keyLock);
                             break;
 #endif
 #ifdef WOLFPKCS11_LMS
@@ -20481,8 +20545,7 @@ int WP11_Rsa_PublicEncrypt(unsigned char* in, word32 inLen, unsigned char* out,
     int ret;
     WC_RNG rng;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     ret = wp11_Rsa_CheckRange(in, inLen, pub->data.rsaKey);
     if (ret == 0)
         ret = Rng_New(&slot->token.rng, &slot->token.rngLock, &rng);
@@ -20491,8 +20554,7 @@ int WP11_Rsa_PublicEncrypt(unsigned char* in, word32 inLen, unsigned char* out,
                                                        pub->data.rsaKey, &rng);
         Rng_Free(&rng);
     }
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     return ret;
 }
@@ -20518,8 +20580,7 @@ int WP11_Rsa_PrivateDecrypt(unsigned char* in, word32 inLen, unsigned char* out,
     int ret;
     WC_RNG rng;
 
-    if (priv->lock != NULL)
-        WP11_Lock_LockRO(priv->lock);
+    wp11_Object_LockKey(priv);
     ret = wp11_Object_KeyStateLocked(priv);
     /* Older wolfCrypt skips this check on a raw private decrypt. */
     if (ret == 0)
@@ -20540,8 +20601,7 @@ int WP11_Rsa_PrivateDecrypt(unsigned char* in, word32 inLen, unsigned char* out,
         }
         Rng_Free(&rng);
     }
-    if (priv->lock != NULL)
-        WP11_Lock_UnlockRO(priv->lock);
+    wp11_Object_UnlockKey(priv);
 
     return ret;
 }
@@ -20566,8 +20626,7 @@ int WP11_RsaPkcs15_PublicEncrypt(unsigned char* in, word32 inLen,
     int ret;
     WC_RNG rng;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     ret = Rng_New(&slot->token.rng, &slot->token.rngLock, &rng);
     if (ret == 0) {
         ret = wc_RsaPublicEncrypt_ex(in, inLen, out, *outLen, pub->data.rsaKey,
@@ -20575,8 +20634,7 @@ int WP11_RsaPkcs15_PublicEncrypt(unsigned char* in, word32 inLen,
                                        WC_HASH_TYPE_NONE, WC_MGF1NONE, NULL, 0);
         Rng_Free(&rng);
     }
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     if (ret >= 0) {
         *outLen = ret;
@@ -20676,8 +20734,7 @@ int WP11_RsaOaep_PublicEncrypt(unsigned char* in, word32 inLen,
     WP11_Slot* slot = WP11_Session_GetSlot(session);
     WC_RNG rng;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     ret = Rng_New(&slot->token.rng, &slot->token.rngLock, &rng);
     if (ret == 0) {
         ret = wc_RsaPublicEncrypt_ex(in, inLen, out, *outLen, pub->data.rsaKey,
@@ -20685,8 +20742,7 @@ int WP11_RsaOaep_PublicEncrypt(unsigned char* in, word32 inLen,
                                          oaep->mgf, oaep->label, oaep->labelSz);
         Rng_Free(&rng);
     }
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     if (ret >= 0) {
         *outLen = ret;
@@ -20800,18 +20856,15 @@ int WP11_Rsa_Sign(unsigned char* in, word32 inLen, unsigned char* sig,
     byte data[RSA_MAX_SIZE / 8];
     word32 keyLen;
 
-    if (priv->lock != NULL)
-        WP11_Lock_LockRO(priv->lock);
+    wp11_Object_LockKey(priv);
     if (wp11_Object_KeyStateLocked(priv) != 0) {
-        if (priv->lock != NULL)
-            WP11_Lock_UnlockRO(priv->lock);
+        wp11_Object_UnlockKey(priv);
         return BAD_STATE_E;
     }
 
     keyLen = wc_RsaEncryptSize(priv->data.rsaKey);
     if (keyLen > sizeof(data)) {
-        if (priv->lock != NULL)
-            WP11_Lock_UnlockRO(priv->lock);
+        wp11_Object_UnlockKey(priv);
         return BUFFER_E;
     }
     if (inLen < keyLen) {
@@ -20845,8 +20898,7 @@ int WP11_Rsa_Sign(unsigned char* in, word32 inLen, unsigned char* sig,
         Rng_Free(&rng);
     }
 
-    if (priv->lock != NULL)
-        WP11_Lock_UnlockRO(priv->lock);
+    wp11_Object_UnlockKey(priv);
     wc_ForceZero(data, sizeof(data));
 
     return ret;
@@ -20882,8 +20934,7 @@ int WP11_Rsa_Verify_Recover(CK_MECHANISM_TYPE mechanism, unsigned char* sig,
     if (sigLen > sizeof(dec))
         return CKR_FUNCTION_FAILED;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
 
     switch (mechanism) {
         case CKM_RSA_PKCS:
@@ -20917,8 +20968,7 @@ int WP11_Rsa_Verify_Recover(CK_MECHANISM_TYPE mechanism, unsigned char* sig,
             break;
     }
 
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     if (wp11_Rsa_SigInvalid(ret))
         ret = CKR_SIGNATURE_INVALID;
@@ -20960,12 +21010,10 @@ int WP11_Rsa_Verify(unsigned char* sig, word32 sigLen, unsigned char* in,
 
     *stat = 0;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     decSigLen = wc_RsaEncryptSize(pub->data.rsaKey);
     if (inLen > decSigLen || decSigLen > sizeof(decSig)) {
-        if (pub->lock != NULL)
-            WP11_Lock_UnlockRO(pub->lock);
+        wp11_Object_UnlockKey(pub);
         return BUFFER_E;
     }
 
@@ -20974,8 +21022,7 @@ int WP11_Rsa_Verify(unsigned char* sig, word32 sigLen, unsigned char* in,
         ret = wc_RsaDirect(sig, sigLen, decSig, &decSigLen, pub->data.rsaKey,
                            RSA_PUBLIC_DECRYPT, NULL);
     }
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     if (ret > 0)
         ret = 0;
@@ -21015,8 +21062,7 @@ int WP11_RsaPkcs15_Sign(unsigned char* encHash, word32 encHashLen,
     int ret;
     WC_RNG rng;
 
-    if (priv->lock != NULL)
-        WP11_Lock_LockRO(priv->lock);
+    wp11_Object_LockKey(priv);
     ret = wp11_Object_KeyStateLocked(priv);
     if (ret == 0)
         ret = Rng_New(&slot->token.rng, &slot->token.rngLock, &rng);
@@ -21039,8 +21085,7 @@ int WP11_RsaPkcs15_Sign(unsigned char* encHash, word32 encHashLen,
         Rng_Free(&rng);
     }
 
-    if (priv->lock != NULL)
-        WP11_Lock_UnlockRO(priv->lock);
+    wp11_Object_UnlockKey(priv);
 
     return ret;
 }
@@ -21067,12 +21112,10 @@ int WP11_RsaPkcs15_Verify(unsigned char* sig, word32 sigLen,
 
     *stat = 0;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     decSigLen = ret = wc_RsaSSL_Verify(sig, sigLen, decSig, sizeof(decSig),
                                                              pub->data.rsaKey);
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     if (ret > 0)
         ret = 0;
@@ -21112,8 +21155,7 @@ int WP11_RsaPKCSPSS_Sign(unsigned char* hash, word32 hashLen,
     WP11_Slot* slot = WP11_Session_GetSlot(session);
     WC_RNG rng;
 
-    if (priv->lock != NULL)
-        WP11_Lock_LockRO(priv->lock);
+    wp11_Object_LockKey(priv);
     ret = wp11_Object_KeyStateLocked(priv);
     if (ret == 0)
         ret = Rng_New(&slot->token.rng, &slot->token.rngLock, &rng);
@@ -21136,8 +21178,7 @@ int WP11_RsaPKCSPSS_Sign(unsigned char* hash, word32 hashLen,
         }
         Rng_Free(&rng);
     }
-    if (priv->lock != NULL)
-        WP11_Lock_UnlockRO(priv->lock);
+    wp11_Object_UnlockKey(priv);
 
     return ret;
 }
@@ -21166,13 +21207,11 @@ int WP11_RsaPKCSPSS_Verify(unsigned char* sig, word32 sigLen,
 
     *stat = 0;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     decSz = ret = wc_RsaPSS_Verify_ex(sig, sigLen, decSig, sizeof(decSig),
                                  pss->hashType, pss->mgf, pss->saltLen,
                                  pub->data.rsaKey);
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
     if (ret >= 0)
         ret = 0;
 
@@ -21612,8 +21651,7 @@ int WP11_Ec_SerializeKeyPTPKC8(WP11_Object* object, byte* output,
         return OBJ_TYPE_E;
 
     key = object->data.ecKey;
-    if (object->lock != NULL)
-        WP11_Lock_LockRO(object->lock);
+    wp11_Object_LockKey(object);
     ret = wp11_Object_KeyStateLocked(object);
     if (ret == 0 && key->type != ECC_PRIVATEKEY &&
             key->type != ECC_PRIVATEKEY_ONLY) {
@@ -21631,8 +21669,7 @@ int WP11_Ec_SerializeKeyPTPKC8(WP11_Object* object, byte* output,
         if (ret == LENGTH_ONLY_E || ret > 0)
             ret = 0;
     }
-    if (object->lock != NULL)
-        WP11_Lock_UnlockRO(object->lock);
+    wp11_Object_UnlockKey(object);
 
     return ret;
 }
@@ -21913,8 +21950,12 @@ int WP11_Ec_Sign(unsigned char* hash, word32 hashLen, unsigned char* sig,
     if (ret == 0) {
         encSigLen = sizeof(encSig);
 
+    #ifdef WP11_EC_SIGN_WRITES_KEY
+        wp11_Object_LockKey(priv);
+    #else
         if (priv->lock != NULL)
             WP11_Lock_LockRO(priv->lock);
+    #endif
 
         ret = wp11_Object_KeyStateLocked(priv);
         if (ret == 0)
@@ -21935,8 +21976,12 @@ int WP11_Ec_Sign(unsigned char* hash, word32 hashLen, unsigned char* sig,
             Rng_Free(&rng);
         }
 
+    #ifdef WP11_EC_SIGN_WRITES_KEY
+        wp11_Object_UnlockKey(priv);
+    #else
         if (priv->lock != NULL)
             WP11_Lock_UnlockRO(priv->lock);
+    #endif
 
         if (ret == 0) {
             ret = Pkcs11ECDSASig_Decode(encSig, encSigLen, sig, ordSz);
@@ -21969,8 +22014,7 @@ int WP11_Ec_Verify(unsigned char* sig, word32 sigLen, unsigned char* hash,
     word32 encSigLen;
 
     *stat = 0;
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
     if (sigLen != (word32)(2 * pub->data.ecKey->dp->size))
         ret = BAD_FUNC_ARG;
     if (ret == 0) {
@@ -21983,8 +22027,7 @@ int WP11_Ec_Verify(unsigned char* sig, word32 sigLen, unsigned char* hash,
             ret = 0;
         }
     }
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     return ret;
 }
@@ -22281,8 +22324,7 @@ int WP11_Mldsa_Sign(unsigned char* data, word32 dataLen, unsigned char* sig,
     if (data == NULL)
         data = &empty;
 
-    if (priv->lock != NULL)
-        WP11_Lock_LockRO(priv->lock);
+    wp11_Object_LockKey(priv);
 
     ret = wp11_Object_KeyStateLocked(priv);
     if (ret == 0)
@@ -22333,8 +22375,7 @@ int WP11_Mldsa_Sign(unsigned char* data, word32 dataLen, unsigned char* sig,
 
     params->ctxSz = 0;
 
-    if (priv->lock != NULL)
-        WP11_Lock_UnlockRO(priv->lock);
+    wp11_Object_UnlockKey(priv);
 
     return ret;
 }
@@ -22360,8 +22401,7 @@ int WP11_Mldsa_Verify(unsigned char* sig, word32 sigLen, unsigned char* data,
     WP11_MldsaParams* params = &session->params.mldsa;
 
     *stat = 0;
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
 
     if (sigLen != (word32)wp11_Mldsa_SigLen(pub))
         ret = BAD_FUNC_ARG;
@@ -22385,8 +22425,7 @@ int WP11_Mldsa_Verify(unsigned char* sig, word32 sigLen, unsigned char* data,
 
     params->ctxSz = 0;
 
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     return ret;
 }
@@ -22931,22 +22970,19 @@ int WP11_MlKem_Encapsulate(WP11_Object* pub, unsigned char** sharedSecret,
     if ((wp11_Object_Flags(pub) & WP11_FLAG_ENCAPSULATE) == 0)
         return CKR_KEY_FUNCTION_NOT_PERMITTED;
 
-    if (pub->lock != NULL)
-        WP11_Lock_LockRO(pub->lock);
+    wp11_Object_LockKey(pub);
 
     mlKemKey = pub->data.mlKemKey;
     ret = wc_MlKemKey_CipherTextSize(mlKemKey, &ctLen);
     if (ret == 0) {
         if (pCiphertext == NULL) {
             *pulCiphertextLen = ctLen;
-            if (pub->lock != NULL)
-                WP11_Lock_UnlockRO(pub->lock);
+            wp11_Object_UnlockKey(pub);
             return CKR_OK;
         }
         else if (*pulCiphertextLen < ctLen) {
             *pulCiphertextLen = ctLen;
-            if (pub->lock != NULL)
-                WP11_Lock_UnlockRO(pub->lock);
+            wp11_Object_UnlockKey(pub);
             return CKR_BUFFER_TOO_SMALL;
         }
         *pulCiphertextLen = ctLen;
@@ -22977,8 +23013,7 @@ int WP11_MlKem_Encapsulate(WP11_Object* pub, unsigned char** sharedSecret,
         *sharedSecret = NULL;
     }
 
-    if (pub->lock != NULL)
-        WP11_Lock_UnlockRO(pub->lock);
+    wp11_Object_UnlockKey(pub);
 
     return ret;
 }
@@ -23014,8 +23049,7 @@ int WP11_MlKem_Decapsulate(WP11_Object* priv, unsigned char** sharedSecret,
     if ((wp11_Object_Flags(priv) & WP11_FLAG_DECAPSULATE) == 0)
         return CKR_KEY_FUNCTION_NOT_PERMITTED;
 
-    if (priv->lock != NULL)
-        WP11_Lock_LockRO(priv->lock);
+    wp11_Object_LockKey(priv);
 
     mlKemKey = priv->data.mlKemKey;
     ret = wp11_Object_KeyStateLocked(priv);
@@ -23044,8 +23078,7 @@ int WP11_MlKem_Decapsulate(WP11_Object* priv, unsigned char** sharedSecret,
         *sharedSecret = NULL;
     }
 
-    if (priv->lock != NULL)
-        WP11_Lock_UnlockRO(priv->lock);
+    wp11_Object_UnlockKey(priv);
 
     return ret;
 }
