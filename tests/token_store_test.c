@@ -3481,6 +3481,134 @@ static void test_copy_sees_other_change(void)
     funcList->C_Finalize(NULL);
 }
 
+static CK_OBJECT_HANDLE readObj = CK_INVALID_HANDLE;
+
+/* Destroy the object this process reads. */
+static int change_destroy_read(CK_SLOT_ID slot)
+{
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    int code = 0;
+
+    if (lib_init() != CKR_OK || user_session(slot, &session) != CKR_OK)
+        return 20;
+    if (funcList->C_DestroyObject(session, readObj) != CKR_OK)
+        code |= 1;
+    close_session(session);
+    if (funcList->C_Finalize(NULL) != CKR_OK)
+        code |= 2;
+    return code;
+}
+
+/* Change the label of the object this process reads. */
+static int change_rename_read(CK_SLOT_ID slot)
+{
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_ATTRIBUTE rename = { CKA_LABEL, (CK_VOID_PTR)"read-new", 8 };
+    int code = 0;
+
+    if (lib_init() != CKR_OK || user_session(slot, &session) != CKR_OK)
+        return 20;
+    if (funcList->C_SetAttributeValue(session, readObj, &rename, 1) != CKR_OK)
+        code |= 1;
+    close_session(session);
+    if (funcList->C_Finalize(NULL) != CKR_OK)
+        code |= 2;
+    return code;
+}
+
+#define READ_FIND   0
+#define READ_ATTR   1
+#define READ_SIZE   2
+#define READ_LABEL  3
+
+/* A search, an attribute read and a size read each see an object another
+ * process created, changed or destroyed, in a session opened with flags. */
+static void test_read_sees_other_change(int read, CK_FLAGS flags)
+{
+    CK_RV rv;
+    CK_SLOT_ID slot = 0;
+    CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
+    CK_ULONG size = 0;
+    byte value[sizeof(keyData)];
+    CK_ATTRIBUTE get = { CKA_LABEL, value, sizeof(value) };
+    pid_t addPid = -1;
+    pid_t changePid = -1;
+    int addGo = -1;
+    int changeGo = -1;
+
+    printf("\n--- read %d after another process's change, R/%s session ---\n",
+           read, (flags & CKF_RW_SESSION) ? "W" : "O");
+    rv = token_setup(&slot);
+    CHECK_RV(rv, "token setup", CKR_OK);
+    if (rv == CKR_OK)
+        rv = user_session(slot, &session);
+    if (rv == CKR_OK) {
+        rv = create_token_secret(session, "read-first", &readObj);
+        CHECK_RV(rv, "create token object", CKR_OK);
+    }
+    close_session(session);
+    session = CK_INVALID_HANDLE;
+    funcList->C_Finalize(NULL);
+    if (rv == CKR_OK) {
+        addPid = fork_changer(change_add, slot, &addGo);
+        changePid = fork_changer((read == READ_LABEL) ? change_rename_read :
+                                 change_destroy_read, slot, &changeGo);
+        if (addPid < 0 || changePid < 0)
+            rv = CKR_GENERAL_ERROR;
+    }
+    if (rv == CKR_OK)
+        rv = lib_init();
+    if (rv == CKR_OK) {
+        rv = funcList->C_OpenSession(slot, CKF_SERIAL_SESSION | flags, NULL,
+                                     NULL, &session);
+    }
+    if (rv == CKR_OK) {
+        rv = funcList->C_Login(session, CKU_USER, (CK_UTF8CHAR_PTR)userPin,
+                               (CK_ULONG)XSTRLEN(userPin));
+        CHECK_RV(rv, "login", CKR_OK);
+    }
+    if (rv == CKR_OK) {
+        CHECK_TRUE(count_label(session, "read-first") == 1 &&
+                   count_label(session, "reload-child") == 0,
+                   "objects before the change");
+    }
+    if (addPid > 0) {
+        CHECK_TRUE(run_changer(addPid, addGo) == 0,
+                   "other process stores an object");
+    }
+    if (rv == CKR_OK && read == READ_FIND) {
+        CHECK_TRUE(count_label(session, "reload-child") == 1,
+                   "search finds the other process's object");
+    }
+    if (changePid > 0) {
+        CHECK_TRUE(run_changer(changePid, changeGo) == 0,
+                   "other process changes or destroys an object");
+    }
+    if (rv == CKR_OK && read == READ_FIND) {
+        CHECK_TRUE(count_label(session, "read-first") == 0 &&
+                   count_label(session, "reload-child") == 1,
+                   "search finds only the object left");
+    }
+    else if (rv == CKR_OK && read == READ_ATTR) {
+        rv = funcList->C_GetAttributeValue(session, readObj, &get, 1);
+        CHECK_RV(rv, "attribute of the destroyed object",
+                 CKR_OBJECT_HANDLE_INVALID);
+    }
+    else if (rv == CKR_OK && read == READ_LABEL) {
+        rv = funcList->C_GetAttributeValue(session, readObj, &get, 1);
+        CHECK_TRUE(rv == CKR_OK && get.ulValueLen == 8 &&
+                   XMEMCMP(value, "read-new", 8) == 0,
+                   "attribute read returns the changed label");
+    }
+    else if (rv == CKR_OK) {
+        rv = funcList->C_GetObjectSize(session, readObj, &size);
+        CHECK_RV(rv, "size of the destroyed object",
+                 CKR_OBJECT_HANDLE_INVALID);
+    }
+    close_session(session);
+    funcList->C_Finalize(NULL);
+}
+
 /* A reload that cannot read what another process stored leaves the token in
  * memory as it was. */
 static void test_reload_failure_keeps_token(void)
@@ -3489,6 +3617,10 @@ static void test_reload_failure_keeps_token(void)
     CK_SLOT_ID slot = 0;
     CK_SESSION_HANDLE session = CK_INVALID_HANDLE;
     CK_OBJECT_HANDLE obj;
+    CK_OBJECT_HANDLE first = CK_INVALID_HANDLE;
+    CK_ULONG size = 0;
+    byte value[8];
+    CK_ATTRIBUTE get = { CKA_LABEL, value, sizeof(value) };
     CK_SESSION_INFO info;
     char path[512];
     static const byte junk[2] = { 0xff, 0xff };
@@ -3501,7 +3633,7 @@ static void test_reload_failure_keeps_token(void)
     if (rv == CKR_OK)
         rv = user_session(slot, &session);
     if (rv == CKR_OK)
-        rv = create_token_secret(session, "rf-first", &obj);
+        rv = create_token_secret(session, "rf-first", &first);
     close_session(session);
     session = CK_INVALID_HANDLE;
     funcList->C_Finalize(NULL);
@@ -3526,6 +3658,10 @@ static void test_reload_failure_keeps_token(void)
                    "create fails when the token cannot be read");
         CHECK_TRUE(count_label(session, "rf-first") == 1,
                    "loaded object is kept");
+        rv = funcList->C_GetAttributeValue(session, first, &get, 1);
+        CHECK_RV(rv, "attribute of the loaded object", CKR_OK);
+        rv = funcList->C_GetObjectSize(session, first, &size);
+        CHECK_RV(rv, "size of the loaded object", CKR_OK);
         rv = funcList->C_GetSessionInfo(session, &info);
         CHECK_TRUE(rv == CKR_OK && info.state == CKS_RW_USER_FUNCTIONS,
                    "login is kept");
@@ -6238,6 +6374,14 @@ static int run_tests(void)
     test_dropped_key_retires_session_objects();
 #endif
     test_copy_sees_other_change();
+    test_read_sees_other_change(READ_FIND, CKF_RW_SESSION);
+    test_read_sees_other_change(READ_FIND, 0);
+    test_read_sees_other_change(READ_ATTR, CKF_RW_SESSION);
+    test_read_sees_other_change(READ_ATTR, 0);
+    test_read_sees_other_change(READ_SIZE, CKF_RW_SESSION);
+    test_read_sees_other_change(READ_SIZE, 0);
+    test_read_sees_other_change(READ_LABEL, CKF_RW_SESSION);
+    test_read_sees_other_change(READ_LABEL, 0);
     test_reload_failure_keeps_token();
     test_failed_pin_change_reloads(0);
     test_failed_pin_change_reloads(1);

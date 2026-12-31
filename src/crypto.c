@@ -2226,6 +2226,20 @@ static CK_RV RefreshForObject(WP11_Session* session, CK_OBJECT_HANDLE hObject)
 }
 
 /**
+ * Load a token object's token again before a call that only reads the object,
+ * in read-only sessions too. The token is read as loaded when it cannot be
+ * loaded again.
+ *
+ * @param  session  [in]  Session object.
+ * @param  hObject  [in]  Handle of the object read.
+ */
+static void RefreshForRead(WP11_Session* session, CK_OBJECT_HANDLE hObject)
+{
+    if (WP11_Object_HandleOnToken(hObject))
+        (void)WP11_Slot_Refresh(WP11_Session_GetSlot(session));
+}
+
+/**
  * Take back an object that a failing call added. Other sessions may already
  * use it, so it is discarded like a destroyed object. One that a store without
  * a batch fails to let go of stays on the token.
@@ -3390,6 +3404,7 @@ static CK_RV wp11_C_GetObjectSize(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GetObjectSize", rv);
         return rv;
     }
+    RefreshForRead(session, hObject);
 
     ret = WP11_Object_Find(session, hObject, &obj);
     if (ret != 0) {
@@ -3472,6 +3487,7 @@ static CK_RV wp11_C_GetAttributeValue(CK_SESSION_HANDLE hSession,
         WOLFPKCS11_LEAVE("C_GetAttributeValue", rv);
         return rv;
     }
+    RefreshForRead(session, hObject);
 
     ret = WP11_Object_Find(session, hObject, &obj);
     if (ret != 0) {
@@ -3792,6 +3808,9 @@ CK_RV C_FindObjectsInit(CK_SESSION_HANDLE hSession,
         onToken = *(CK_BBOOL*)attr->pValue;
     }
 
+    /* The token is searched as loaded when it cannot be loaded again. */
+    if (onToken)
+        (void)WP11_Slot_Refresh(WP11_Session_GetSlot(session));
     ret = WP11_Session_Find(session, onToken, pTemplate, ulCount);
     if (ret != 0) {
         WP11_Session_FindFinal(session);
