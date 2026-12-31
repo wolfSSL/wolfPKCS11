@@ -3513,7 +3513,7 @@ static CK_RV test_moved_key_old_record(void)
     CK_OBJECT_HANDLE oldPub = CK_INVALID_HANDLE, oldPriv = CK_INVALID_HANDLE;
     static CK_BYTE id[] = "hss-old-id";
     static CK_BYTE oldId[] = "hss-old-id-gone";
-    unsigned long childRes[3] = { 0, 0, 0 };
+    unsigned long signRes[3] = { 0, 0, 0 };
     int toB[2], fromB[2];
     pid_t pid;
     int status = 0;
@@ -3593,8 +3593,8 @@ static CK_RV test_moved_key_old_record(void)
     if (ret == CKR_OK)
         (void)funcList->C_DestroyObject(session, oldPriv);
     if (write(toB[1], &c, 1) != 1 ||
-            read(fromB[0], childRes, sizeof(childRes)) !=
-                (ssize_t)sizeof(childRes)) {
+            read(fromB[0], signRes, sizeof(signRes)) !=
+                (ssize_t)sizeof(signRes)) {
         ret = CKR_GENERAL_ERROR;
     }
     close(toB[1]);
@@ -3604,7 +3604,7 @@ static CK_RV test_moved_key_old_record(void)
         ret = CKR_GENERAL_ERROR;
     }
     if (ret == CKR_OK) {
-        ret = check_sign_after_change(session, id, sizeof(id) - 1, childRes);
+        ret = check_sign_after_change(session, id, sizeof(id) - 1, signRes);
     }
     if (ret == CKR_OK)
         ret = find_by_id(session, CKO_PRIVATE_KEY, id, sizeof(id) - 1, &priv);
@@ -4752,7 +4752,7 @@ static CK_RV test_failed_move_old_id_reused(void)
         { CKA_TOKEN,    &ckTrue,      sizeof(ckTrue)      },
         { CKA_VALUE,    aesKey,       sizeof(aesKey)      },
     };
-    unsigned long childRes[3] = { 0, 0, 0 };
+    unsigned long signRes[3] = { 0, 0, 0 };
     int toB[2], fromB[2];
     pid_t pid;
     int status = 0;
@@ -4810,8 +4810,8 @@ static CK_RV test_failed_move_old_id_reused(void)
         CHECK_CKR(ret, "create AES key");
     }
     if (write(toB[1], &c, 1) != 1 ||
-            read(fromB[0], childRes, sizeof(childRes)) !=
-                (ssize_t)sizeof(childRes)) {
+            read(fromB[0], signRes, sizeof(signRes)) !=
+                (ssize_t)sizeof(signRes)) {
         ret = CKR_GENERAL_ERROR;
     }
     close(toB[1]);
@@ -4821,7 +4821,7 @@ static CK_RV test_failed_move_old_id_reused(void)
         ret = CKR_GENERAL_ERROR;
     }
     if (ret == CKR_OK) {
-        ret = check_sign_after_change(session, idB, sizeof(idB) - 1, childRes);
+        ret = check_sign_after_change(session, idB, sizeof(idB) - 1, signRes);
     }
     if (ret == CKR_OK) {
         ret = sign_verify_by_id(session, idB, sizeof(idB) - 1);
